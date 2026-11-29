@@ -1,0 +1,119 @@
+# Manual promote of always-on test servers (SHO-35 / TRL-50).
+# workflow_dispatch only — Maintainers of TorgLink/ShortP2P.
+#
+# Target repo: https://github.com/TorgLink/ShortP2P
+# Steps on each host:
+#   1) checkout selected branch into /shortp2p_server
+#   2) nohup dotnet run -c Release in src/Server/ShortP2P.MessengerServer.Api
+#
+# Secrets (never commit values):
+#   SSH_HOST_A / SSH_USER_A / SSH_PASS_A
+#   SSH_HOST_B / SSH_USER_B / SSH_PASS_B
+# Optional:
+#   TEST_SERVER_SSH_PORT  — default 22
+#   SHORTP2P_GIT_TOKEN    — PAT if the repo clone needs auth
+name: "Test servers: promote"
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Which always-on test environment to update
+        required: true
+        type: choice
+        options:
+          - dev-community
+          - community
+          - both
+        default: dev-community
+      branch:
+        description: ShortP2P git branch (or tag/ref) to check out under /shortp2p_server
+        required: true
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-server-promote-${{ inputs.target }}-${{ inputs.branch }}
+  cancel-in-progress: false
+
+jobs:
+  promote-dev-community:
+    name: Promote dev-community (A)
+    if: ${{ inputs.target == 'dev-community' || inputs.target == 'both' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install sshpass
+        run: sudo apt-get update && sudo apt-get install -y sshpass
+      - name: Require secrets
+        env:
+          SSH_HOST_A: ${{ secrets.SSH_HOST_A }}
+          SSH_USER_A: ${{ secrets.SSH_USER_A }}
+          SSH_PASS_A: ${{ secrets.SSH_PASS_A }}
+        run: |
+          set -euo pipefail
+          for name in SSH_HOST_A SSH_USER_A SSH_PASS_A; do
+            if [ -z "${!name}" ]; then
+              echo "Missing repository secret: ${name}" >&2
+              exit 1
+            fi
+          done
+      - name: Checkout branch and nohup Api
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST_A }}
+          SSH_USER: ${{ secrets.SSH_USER_A }}
+          SSH_PASSWORD: ${{ secrets.SSH_PASS_A }}
+          SSH_PORT: ${{ secrets.TEST_SERVER_SSH_PORT }}
+          BRANCH: ${{ inputs.branch }}
+          REPO_URL: https://github.com/TorgLink/ShortP2P.git
+          GIT_TOKEN: ${{ secrets.SHORTP2P_GIT_TOKEN }}
+          REMOTE_ROOT: /shortp2p_server
+          API_BASE_URL: "https://103.195.5.190:51111"
+          TARGET_LABEL: "dev-community"
+        run: |
+          set -euo pipefail
+          export SSH_PORT="${SSH_PORT:-22}"
+          chmod +x scripts/ci/promote-test-server.sh
+          bash scripts/ci/promote-test-server.sh
+
+  promote-community:
+    name: Promote community (B)
+    if: ${{ inputs.target == 'community' || inputs.target == 'both' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install sshpass
+        run: sudo apt-get update && sudo apt-get install -y sshpass
+      - name: Require secrets
+        env:
+          SSH_HOST_B: ${{ secrets.SSH_HOST_B }}
+          SSH_USER_B: ${{ secrets.SSH_USER_B }}
+          SSH_PASS_B: ${{ secrets.SSH_PASS_B }}
+        run: |
+          set -euo pipefail
+          for name in SSH_HOST_B SSH_USER_B SSH_PASS_B; do
+            if [ -z "${!name}" ]; then
+              echo "Missing repository secret: ${name}" >&2
+              exit 1
+            fi
+          done
+      - name: Checkout branch and nohup Api
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST_B }}
+          SSH_USER: ${{ secrets.SSH_USER_B }}
+          SSH_PASSWORD: ${{ secrets.SSH_PASS_B }}
+          SSH_PORT: ${{ secrets.TEST_SERVER_SSH_PORT }}
+          BRANCH: ${{ inputs.branch }}
+          REPO_URL: https://github.com/TorgLink/ShortP2P.git
+          GIT_TOKEN: ${{ secrets.SHORTP2P_GIT_TOKEN }}
+          REMOTE_ROOT: /shortp2p_server
+          API_BASE_URL: "https://103.195.6.73:51111"
+          TARGET_LABEL: "community"
+        run: |
+          set -euo pipefail
+          export SSH_PORT="${SSH_PORT:-22}"
+          chmod +x scripts/ci/promote-test-server.sh
+          bash scripts/ci/promote-test-server.sh
