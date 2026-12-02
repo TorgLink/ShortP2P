@@ -17,17 +17,8 @@ namespace ShortP2P.Client.Services;
 /// </summary>
 public static class IncomingChatInviteHandler
 {
-    /// <param name="repo"></param>
-    /// <param name="sendInviteReplyAsync">
-    ///     Если задано, отправляет пиру обратное приглашение с нашим ключом (новый чат или обновление маршрута).
-    /// </param>
-    /// <param name="sourceAddress"></param>
-    /// <param name="routingSettings"></param>
-    /// <param name="bluetoothAdapterMac"></param>
-    /// <param name="cancellationToken"></param>
-    /// <param name="datagram"></param>
-    /// <param name="auth"></param>
-    public static async Task TryAcceptAsync(ReadOnlyMemory<byte> datagram, AuthService auth, ChatRepository repo,
+    /// <returns>True when the invite was applied (new chat, route update, or pending key change).</returns>
+    public static async Task<bool> TryAcceptAsync(ReadOnlyMemory<byte> datagram, AuthService auth, ChatRepository repo,
         Func<ReadOnlyMemory<byte>, TransportAddress, CancellationToken, Task>? sendInviteReplyAsync,
         TransportAddress? sourceAddress = null,
         P2pRoutingSettings? routingSettings = null,
@@ -36,23 +27,28 @@ public static class IncomingChatInviteHandler
     {
         if (!ChatInviteCodec.TryParse(datagram.Span, out var peerId, out var nick, out var pubJson, out var host,
                 out var port))
-            return;
+            return false;
 
         var user = auth.CurrentUser;
         if (user == null)
-            return;
+            return false;
 
         if (peerId == CompressedNetworkId.FromShortString(user.NetworkIdShort))
-            return;
+            return false;
 
         if (!IdentityKeySerializer.TryDeserializePublic(pubJson, out var peerPub))
-            return;
+        {
+            Trace.TraceWarning(
+                $"[Invite] rejected from {peerId.ToShortString()}: public key missing or not identity v2" +
+                (IdentityKeySerializer.IsLegacyRsaJson(pubJson) ? " (legacy RSA)" : ""));
+            return false;
+        }
 
         if (!peerId.MatchesIdentityPublicKey(peerPub))
         {
             Trace.TraceWarning(
                 $"[Invite] rejected: NetworkId {peerId.ToShortString()} does not match identity public key");
-            return;
+            return false;
         }
 
         var idShort = peerId.ToShortString();
@@ -66,7 +62,8 @@ public static class IncomingChatInviteHandler
         if (existing != null)
         {
             var previousKey = existing.PeerRsaPublicJson;
-            var keyChanged = !string.IsNullOrWhiteSpace(previousKey) &&
+            var hasPinnedKey = IdentityKeySerializer.TryDeserializePublic(previousKey, out _);
+            var keyChanged = hasPinnedKey &&
                              !IdentityKeySerializer.PublicKeyJsonEquals(previousKey, pubJson);
 
             if (keyChanged)
@@ -74,14 +71,16 @@ public static class IncomingChatInviteHandler
                 // Do not overwrite the pinned key. Stash a pending change for an explicit UI accept.
                 await repo.SetPendingPeerKeyChangeAsync(existing.Id, pubJson, nick, effectiveHost, keySource)
                     .ConfigureAwait(false);
-                return;
+                return true;
             }
 
             var mergedHost = PeerHostList.WithPrimaryFirst(existing.PeerHost, effectiveHost);
             var chatPeerPort = existing.PeerPort is < 1 or > 65535 || existing.PeerPort == ChatInviteCodec.InviteUdpPort
                 ? PresencePingCodec.DefaultDataUdpPort
                 : existing.PeerPort;
-            await repo.UpdateChatP2pRouteAsync(existing.Id, mergedHost, chatPeerPort, null, pubJson, keySource)
+            // Empty / legacy local key: apply identity v2 directly (TOFU refill after migration wipe).
+            await repo.UpdateChatP2pRouteAsync(existing.Id, mergedHost, chatPeerPort, null, pubJson, keySource,
+                    acceptKeyChange: !hasPinnedKey)
                 .ConfigureAwait(false);
             await repo.TryUpdatePeerNicknameAsync(existing.Id, nick).ConfigureAwait(false);
             existing.PeerHost = mergedHost;
@@ -96,7 +95,7 @@ public static class IncomingChatInviteHandler
                     bluetoothAdapterMac);
             }
 
-            return;
+            return true;
         }
 
         // TOFU: first invite for this NetworkId pins the key.
@@ -108,6 +107,8 @@ public static class IncomingChatInviteHandler
             ScheduleInviteReply(auth, user, host, port, sourceAddress, sendInviteReplyAsync, routingSettings,
                 bluetoothAdapterMac);
         }
+
+        return true;
     }
 
     private static void ScheduleInviteReply(AuthService auth, UserEntity user, string inviteHostList,

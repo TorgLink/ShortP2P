@@ -616,6 +616,40 @@ public sealed class ChatRepository(AppDatabase appDatabase, PeerBlacklist? black
     public void RejectPendingPeerKeyChange(int chatId) =>
         _pendingPeerKeyChanges.TryRemove(chatId, out _);
 
+    /// <summary>
+    /// Clears a stored peer public key that is empty/corrupt/legacy RSA (pre-identity v2).
+    /// If a pending identity-v2 key was stashed while RSA was pinned, promotes it immediately.
+    /// Returns true when the row was updated.
+    /// </summary>
+    public async Task<bool> ClearInvalidPeerPublicKeyAsync(int chatId)
+    {
+        var conn = await _db.GetConnectionAsync().ConfigureAwait(false);
+        var chat = await conn.FindAsync<ChatEntity>(chatId).ConfigureAwait(false);
+        if (chat == null || string.IsNullOrWhiteSpace(chat.PeerRsaPublicJson))
+            return false;
+
+        if (IdentityKeySerializer.TryDeserializePublic(chat.PeerRsaPublicJson, out _))
+            return false;
+
+        chat.PeerRsaPublicJson = "";
+        chat.UpdatedUtcTicks = DateTime.UtcNow.Ticks;
+        await conn.UpdateAsync(chat).ConfigureAwait(false);
+        NotifyChatListChanged();
+
+        // RSA→v2 invites land in pending while the old key is pinned; after wipe, apply pending TOFU.
+        if (_pendingPeerKeyChanges.TryRemove(chatId, out var pending) &&
+            IdentityKeySerializer.TryDeserializePublic(pending.PublicKeyJson, out _))
+        {
+            var host = string.IsNullOrWhiteSpace(pending.Host) ? chat.PeerHost : pending.Host!;
+            await UpdateChatP2pRouteAsync(chatId, host, chat.PeerPort, chat.RelayRouteBlob, pending.PublicKeyJson,
+                pending.KeySource, acceptKeyChange: true).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(pending.Nickname))
+                await TryUpdatePeerNicknameAsync(chatId, pending.Nickname).ConfigureAwait(false);
+        }
+
+        return true;
+    }
+
     public async Task UpdateChatP2pRouteAsync(int chatId, string peerHost, int peerPort, string? relayRouteBlob,
         string? peerRsaPublicJson = null, PeerKeySource? keySource = null, bool acceptKeyChange = false)
     {
@@ -652,7 +686,8 @@ public sealed class ChatRepository(AppDatabase appDatabase, PeerBlacklist? black
                     chat.PeerKeySourceDetail = keySource.Value.Detail;
                 }
 
-                if (pubChanged && !string.IsNullOrWhiteSpace(previous))
+                // Raise on empty→key too so in-memory sessions pick up TOFU refill after a wipe.
+                if (pubChanged)
                     RaisePeerPublicKeyChanged(chat, previous, trimmed);
             }
         }

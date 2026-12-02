@@ -49,6 +49,15 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
     /// <summary>SHO-10: peer network id → messenger server id chosen after UDP establish failed.</summary>
     private readonly ConcurrentDictionary<string, int> _preferredServerByPeer = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// Last ChatRequest reply (UTC ticks) per peer. Allows a key re-exchange after local key wipe
+    /// without always-reply ping-pong on every long-poll / failover republish.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, long> _lastChatRequestReplyUtcTicks =
+        new(StringComparer.Ordinal);
+
+    private static readonly TimeSpan ChatRequestReplyCooldown = TimeSpan.FromSeconds(45);
+
     /// <summary>Base URLs that answered 404 on bot routes. Bot downloads must not ask them.</summary>
     private readonly ConcurrentDictionary<string, byte> _serversWithoutBotApi = new(StringComparer.OrdinalIgnoreCase);
 
@@ -762,8 +771,17 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
             wire.Length,
             !string.IsNullOrWhiteSpace(latest.PeerRsaPublicJson));
 
-        if (string.IsNullOrWhiteSpace(latest.PeerRsaPublicJson))
+        if (!IdentityKeySerializer.TryDeserializePublic(latest.PeerRsaPublicJson, out var peerKey))
         {
+            if (IdentityKeySerializer.IsLegacyRsaJson(latest.PeerRsaPublicJson) ||
+                !string.IsNullOrWhiteSpace(latest.PeerRsaPublicJson))
+            {
+                _logger.LogWarning(
+                    "Chat {ChatId}: peer public key is legacy/invalid — clearing and re-requesting identity v2",
+                    latest.Id);
+                await _chats.ClearInvalidPeerPublicKeyAsync(latest.Id).ConfigureAwait(false);
+            }
+
             // Do not PollEvents — long-poll owns the inbox waiter. Re-publish ChatRequest and
             // give the background poll a moment to write PeerRsaPublicJson locally.
             try
@@ -777,23 +795,11 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
 
             await DrainInboxOnceAsync(cancellationToken).ConfigureAwait(false);
             latest = await _chats.GetChatAsync(chat.Id).ConfigureAwait(false) ?? latest;
-        }
-
-        if (string.IsNullOrWhiteSpace(latest.PeerRsaPublicJson))
-        {
-            _logger.LogDebug("Send skipped: no peer public key for chat {ChatId}", latest.Id);
-            return null;
-        }
-
-        IdentityPublicKey peerKey;
-        try
-        {
-            peerKey = IdentityKeySerializer.DeserializePublic(latest.PeerRsaPublicJson);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to deserialize peer public key for chat {ChatId}", latest.Id);
-            return null;
+            if (!IdentityKeySerializer.TryDeserializePublic(latest.PeerRsaPublicJson, out peerKey))
+            {
+                _logger.LogDebug("Send skipped: no peer identity public key for chat {ChatId}", latest.Id);
+                return null;
+            }
         }
 
         if (latest.IsBot)
@@ -2428,13 +2434,25 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
 
             var blocked = await _chats.IsPeerBlockedAsync(user.Id, peerId, cancellationToken).ConfigureAwait(false);
             var existing = await _chats.FindChatByPeerNetworkIdAsync(user.Id, peerId).ConfigureAwait(false);
-            var requestKey = request.PublicKey.Trim();
+            var requestKey = request.PublicKey?.Trim() ?? "";
+            LogChatRequest("receive", connection, peerId);
+
+            if (!IdentityKeySerializer.TryDeserializePublic(requestKey, out _))
+            {
+                _logger.LogWarning(
+                    "Ignoring ChatRequest public key from {PeerId}: missing or not identity v2 (legacy RSA?)",
+                    peerId);
+                if (!blocked)
+                    await TryReplyChatRequestAsync(connection, peerId, ourPublic, force: true, cancellationToken)
+                        .ConfigureAwait(false);
+                continue;
+            }
+
             var isNewChat = existing == null;
             var keyChanged = existing != null &&
                              !SafetyNumber.PublicKeyJsonEquals(existing.PeerRsaPublicJson, requestKey);
             var peerNick = await ResolvePeerNicknameAsync(connection, peerId, cancellationToken).ConfigureAwait(false);
             var source = PeerKeySource.Server(connection.Entity.BaseUrl);
-            LogChatRequest("receive", connection, peerId);
             ChatEntity chat;
             if (isNewChat || keyChanged)
             {
@@ -2442,7 +2460,7 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
                     user.Id,
                     peerNick,
                     peerId,
-                    request.PublicKey,
+                    requestKey,
                     peerId,
                     user.DataUdpPort,
                     remote: true,
@@ -2463,28 +2481,11 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
                 continue;
             }
 
-            // Reply only when the peer may still need our key. Always-reply + failover republish
-            // used to ping-pong ChatRequests and re-fire IncomingChatInvite on every long-poll.
-            if (isNewChat || keyChanged)
-            {
-                try
-                {
-                    LogChatRequest("reply", connection, peerId);
-                    await TrackAsync(connection, () => connection.Api.CreateChatRequestAsync(
-                        new ChatRequestCreateRequest
-                        {
-                            PublicKey = ourPublic,
-                            TargetNetworkId = peerId
-                        },
-                        cancellationToken)).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    var (host, port) = SplitServerHostPort(connection.Entity.BaseUrl);
-                    _logger.LogWarning(ex, "Reply ChatRequest failed for peer {PeerId} on {Host}:{Port}",
-                        peerId, host, port);
-                }
-            }
+            // Reply on new/changed key, or periodically so a peer that wiped our key can recover
+            // without always-reply ping-pong on every republish/long-poll.
+            await TryReplyChatRequestAsync(
+                    connection, peerId, ourPublic, force: isNewChat || keyChanged, cancellationToken)
+                .ConfigureAwait(false);
 
             if (isNewChat)
             {
@@ -2495,7 +2496,9 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
                 // Open UI only for a genuine new chat — not duplicate/failover re-delivery.
                 await _chats.NotifyIncomingChatInviteAsync(chat.Id, cancellationToken).ConfigureAwait(false);
             }
-            else if (_sessions.IsStarted(chat.Id) && _sessions.TryGetSession(chat.Id, out var session))
+            else if (keyChanged &&
+                     _sessions.IsStarted(chat.Id) &&
+                     _sessions.TryGetSession(chat.Id, out var session))
             {
                 _logger.LogInformation(
                     "Server ChatRequest from {PeerId}: resyncing started session for chat {ChatId}",
@@ -2503,6 +2506,39 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
                     chat.Id);
                 await session.HandlePeerInviteResyncAsync(cancellationToken).ConfigureAwait(false);
             }
+        }
+    }
+
+    private async Task TryReplyChatRequestAsync(
+        MessengerServerConnection connection,
+        string peerId,
+        string ourPublic,
+        bool force,
+        CancellationToken cancellationToken)
+    {
+        var nowTicks = DateTime.UtcNow.Ticks;
+        if (!force &&
+            _lastChatRequestReplyUtcTicks.TryGetValue(peerId, out var lastTicks) &&
+            new TimeSpan(nowTicks - lastTicks) < ChatRequestReplyCooldown)
+            return;
+
+        try
+        {
+            LogChatRequest("reply", connection, peerId);
+            await TrackAsync(connection, () => connection.Api.CreateChatRequestAsync(
+                new ChatRequestCreateRequest
+                {
+                    PublicKey = ourPublic,
+                    TargetNetworkId = peerId
+                },
+                cancellationToken)).ConfigureAwait(false);
+            _lastChatRequestReplyUtcTicks[peerId] = nowTicks;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            var (host, port) = SplitServerHostPort(connection.Entity.BaseUrl);
+            _logger.LogWarning(ex, "Reply ChatRequest failed for peer {PeerId} on {Host}:{Port}",
+                peerId, host, port);
         }
     }
 

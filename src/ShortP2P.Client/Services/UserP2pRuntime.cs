@@ -786,12 +786,20 @@ public sealed class UserP2pRuntime : IAsyncDisposable
             return;
         }
 
-        await IncomingChatInviteHandler.TryAcceptAsync(datagram, _auth, _chats,
+        var accepted = await IncomingChatInviteHandler.TryAcceptAsync(datagram, _auth, _chats,
             sendInviteReplyAsync,
             remoteAddress,
             Settings,
             Settings.EnableBluetoothTransport ? Settings.SelectedBluetoothAdapterMac : null,
             CancellationToken.None).ConfigureAwait(false);
+
+        if (!accepted)
+        {
+            _logger.LogWarning(
+                "Incoming chat invite from {Peer} via transport kind {Kind} rejected (bad/legacy key or NetworkId mismatch)",
+                initiator.ToShortString(), remoteAddress.Kind);
+            return;
+        }
 
         _logger.LogInformation("Incoming chat invite from {Peer} via transport kind {Kind} accepted",
             initiator.ToShortString(), remoteAddress.Kind);
@@ -935,6 +943,16 @@ public sealed class UserP2pRuntime : IAsyncDisposable
             MessengerServers.Manager.VisibleForSearch = Settings.VisibleForSearch;
         _bluetooth?.SetLocalNetworkId(CompressedNetworkId.FromShortString(user.NetworkIdShort));
         _bluetooth?.ApplySettings(Settings);
+
+        // Server-only hosts (UDP disabled): messenger long-poll only — no invite/data UDP, no LAN scan.
+        if (!Settings.EnableUdpTransport)
+        {
+            _logger.LogInformation(
+                "UDP transport disabled — skipping invite listener, data UDP, and LAN discovery (messenger servers only)");
+            MessengerServers?.Start();
+            await PushSearchVisibilityAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
 
         // Инвайты (отдельный UDP) должны работать даже если presence/LAN bind на Android не удался.
         // SHO-10: a failed invite bind must not skip BLE and messenger servers.
