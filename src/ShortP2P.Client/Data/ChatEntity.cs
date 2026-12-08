@@ -35,5 +35,29 @@ public class ChatEntity
     /// <summary>Сериализованный маршрут ретрансляции (первый хоп + цепочка), null/пусто — прямой UDP.</summary>
     public string? RelayRouteBlob { get; set; }
 
+    /// <summary><see cref="Services.ChatDeliveryPath"/> stored as int. 0 = auto.</summary>
+    public int DeliveryPath { get; set; }
+
+    /// <summary>True when the peer is a messenger-server bot (BotClientInteraction path).</summary>
+    public bool IsBot { get; set; }
+
+    /// <summary>
+    /// True after a successful GET /bots classified this chat (bot with key, or confirmed not in catalog).
+    /// Stops repeating catalog probes on every outbound send for ordinary human chats.
+    /// </summary>
+    public bool BotCatalogChecked { get; set; }
+
+    /// <summary>
+    /// True after both peers advertised EnableMlKem and completed ML-KEM session verification
+    /// (capability exchange + re-established session). Used for the quantum UI mark.
+    /// </summary>
+    public bool MlKemSessionVerified { get; set; }
+
+    /// <summary>
+    /// Last observed peer EnableMlKem advertisement (server or P2P). Survives inbox arrival
+    /// before the local chat session exists so mutual verify can complete on start.
+    /// </summary>
+    public bool PeerAdvertisesMlKem { get; set; }
+
     public long UpdatedUtcTicks { get; set; }
 }

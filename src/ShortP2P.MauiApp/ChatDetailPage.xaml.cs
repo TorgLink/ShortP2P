@@ -63,8 +63,10 @@ public partial class ChatDetailPage : ContentPage
 #if ANDROID
     private global::Android.Media.MediaRecorder? _voiceRecorder;
     private string? _voiceTempPath;
-#endif
     private bool _isVoiceRecording;
+    private IDispatcherTimer? _voiceLimitTimer;
+    private DateTime _voiceRecordStartUtc;
+#endif
 
     public ChatDetailPage(AuthService auth, ChatRepository repo, UserP2pRuntime p2p, ChatMediaOptions media,
         MessengerServerManager messengerServers, ILogger<ChatDetailPage> logger)
@@ -77,9 +79,126 @@ public partial class ChatDetailPage : ContentPage
         _messengerServers = messengerServers;
         _logger = logger;
         MessagesCollection.ItemsSource = _messageItems;
+        WireMessageEntryKeyboard();
     }
 
     public int ChatId { get; set; }
+
+    private void WireMessageEntryKeyboard()
+    {
+        MessageEntry.HandlerChanged += OnMessageEntryHandlerChanged;
+        if (MessageEntry.Handler?.PlatformView is not null)
+            AttachMessageEntryPlatformKeyboard(MessageEntry.Handler.PlatformView);
+    }
+
+    private void OnMessageEntryHandlerChanged(object? sender, EventArgs e)
+    {
+        if (MessageEntry.Handler?.PlatformView is not null)
+            AttachMessageEntryPlatformKeyboard(MessageEntry.Handler.PlatformView);
+    }
+
+    private void AttachMessageEntryPlatformKeyboard(object platformView)
+    {
+#if WINDOWS
+        // MAUI Editor maps to WinUI TextBox with AcceptsReturn=true. That inserts a newline in
+        // TextBox.OnKeyDown before bubbling KeyDown, so Enter never reaches our send handler.
+        // PreviewKeyDown runs first; AcceptsReturn=false keeps multiline via Ctrl+Enter only.
+        if (platformView is Microsoft.UI.Xaml.Controls.TextBox textBox)
+        {
+            textBox.AcceptsReturn = false;
+            textBox.TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap;
+            textBox.PreviewKeyDown -= OnWindowsMessageEntryPreviewKeyDown;
+            textBox.PreviewKeyDown += OnWindowsMessageEntryPreviewKeyDown;
+        }
+#elif ANDROID
+        if (platformView is Android.Widget.EditText editText)
+        {
+            editText.KeyPress -= OnAndroidMessageEntryKeyPress;
+            editText.KeyPress += OnAndroidMessageEntryKeyPress;
+        }
+#endif
+    }
+
+#if WINDOWS
+    private void OnWindowsMessageEntryPreviewKeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
+    {
+        if (e.Key != Windows.System.VirtualKey.Enter)
+            return;
+
+        var ctrl = Microsoft.UI.Input.InputKeyboardSource
+                       .GetKeyStateForCurrentThread(Windows.System.VirtualKey.Control)
+                       .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        var shift = Microsoft.UI.Input.InputKeyboardSource
+                        .GetKeyStateForCurrentThread(Windows.System.VirtualKey.Shift)
+                        .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        var alt = Microsoft.UI.Input.InputKeyboardSource
+                      .GetKeyStateForCurrentThread(Windows.System.VirtualKey.Menu)
+                      .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+
+        if (ctrl)
+        {
+            e.Handled = true;
+            InsertMessageEntryNewline();
+            return;
+        }
+
+        if (shift || alt)
+            return;
+
+        e.Handled = true;
+        _ = SendMessageAsync();
+    }
+#endif
+
+#if ANDROID
+    private void OnAndroidMessageEntryKeyPress(object? sender, Android.Views.View.KeyEventArgs e)
+    {
+        if (e.Event?.Action != Android.Views.KeyEventActions.Down ||
+            e.KeyCode != Android.Views.Keycode.Enter)
+            return;
+
+        var meta = e.Event.MetaState;
+        var ctrl = meta.HasFlag(Android.Views.MetaKeyStates.CtrlOn) ||
+                   meta.HasFlag(Android.Views.MetaKeyStates.CtrlLeftOn) ||
+                   meta.HasFlag(Android.Views.MetaKeyStates.CtrlRightOn);
+        var shift = meta.HasFlag(Android.Views.MetaKeyStates.ShiftOn) ||
+                    meta.HasFlag(Android.Views.MetaKeyStates.ShiftLeftOn) ||
+                    meta.HasFlag(Android.Views.MetaKeyStates.ShiftRightOn);
+        var alt = meta.HasFlag(Android.Views.MetaKeyStates.AltOn) ||
+                  meta.HasFlag(Android.Views.MetaKeyStates.AltLeftOn) ||
+                  meta.HasFlag(Android.Views.MetaKeyStates.AltRightOn);
+
+        if (ctrl)
+        {
+            e.Handled = true;
+            InsertMessageEntryNewline();
+            return;
+        }
+
+        if (shift || alt)
+            return;
+
+        e.Handled = true;
+        _ = SendMessageAsync();
+    }
+#endif
+
+    private void InsertMessageEntryNewline()
+    {
+        var text = MessageEntry.Text ?? "";
+        var cursor = MessageEntry.CursorPosition;
+        if (cursor < 0 || cursor > text.Length)
+            cursor = text.Length;
+        var selectionLength = MessageEntry.SelectionLength;
+        if (selectionLength < 0)
+            selectionLength = 0;
+        if (cursor + selectionLength > text.Length)
+            selectionLength = text.Length - cursor;
+
+        MessageEntry.Text = text.Remove(cursor, selectionLength).Insert(cursor, "\n");
+        MessageEntry.CursorPosition = cursor + 1;
+        MessageEntry.SelectionLength = 0;
+    }
 
     protected override async void OnAppearing()
     {
@@ -133,8 +252,45 @@ public partial class ChatDetailPage : ContentPage
                 await DisplayAlert("P2P", $"Could not start UDP: {ex.Message}", "OK").ConfigureAwait(true);
             }
 
+        RefreshDeliveryPathButton();
         await ReloadMessagesAsync().ConfigureAwait(true);
         RefreshPeerPresenceLabel();
+    }
+
+    private void RefreshDeliveryPathButton()
+    {
+        PathModeItem.Text = _p2pSession == null
+            ? ChatP2PSession.DeliveryPathLabel(ChatDeliveryPath.Auto)
+            : ChatP2PSession.DeliveryPathLabel(_p2pSession.DeliveryPath);
+    }
+
+    private async void OnPathModeClicked(object? sender, EventArgs e)
+    {
+        if (_p2pSession == null)
+            return;
+
+        var choice = await DisplayActionSheetAsync("Путь доставки", "Отмена", null, "Сервер", "Mesh (UDP/BLE)")
+            .ConfigureAwait(true);
+        var path = choice switch
+        {
+            "Сервер" => ChatDeliveryPath.Server,
+            "Mesh (UDP/BLE)" => ChatDeliveryPath.Mesh,
+            _ => (ChatDeliveryPath?)null
+        };
+        if (path == null)
+            return;
+
+        try
+        {
+            await _p2pSession.SwitchDeliveryPathAsync(path.Value).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Delivery path switch failed");
+            await DisplayAlertAsync("Путь доставки", ex.Message, "OK").ConfigureAwait(true);
+        }
+
+        RefreshDeliveryPathButton();
     }
 
     protected override void OnDisappearing()
@@ -410,6 +566,11 @@ public partial class ChatDetailPage : ContentPage
 
     private async void OnSendClicked(object? sender, EventArgs e)
     {
+        await SendMessageAsync().ConfigureAwait(true);
+    }
+
+    private async Task SendMessageAsync()
+    {
         var text = MessageEntry.Text?.Trim() ?? "";
         if (text.Length == 0 || _p2pSession == null)
             return;
@@ -442,11 +603,13 @@ public partial class ChatDetailPage : ContentPage
         if (_p2pSession == null)
             return;
 
+#if ANDROID
         if (_isVoiceRecording)
         {
             await StopVoiceRecordingAndSendAsync().ConfigureAwait(true);
             return;
         }
+#endif
 
         await StartVoiceRecordingAsync().ConfigureAwait(true);
     }
@@ -478,6 +641,7 @@ public partial class ChatDetailPage : ContentPage
 
             _isVoiceRecording = true;
             VoiceButton.Text = "Stop";
+            StartVoiceLimitTimer();
         }
         catch (Exception ex)
         {
@@ -493,6 +657,7 @@ public partial class ChatDetailPage : ContentPage
     private async Task StopVoiceRecordingAndSendAsync()
     {
 #if ANDROID
+        StopVoiceLimitTimer();
         try
         {
             if (_voiceRecorder != null)
@@ -538,7 +703,14 @@ public partial class ChatDetailPage : ContentPage
             }
 
             _media.ValidateDocumentMime(VoiceMessageMime);
-            _media.ValidateDocumentSize(bytes.Length);
+            var maxVoiceBytes = _media.GetMaxVoiceBytes(_p2p.Settings.TrafficQuality);
+            if (bytes.Length > maxVoiceBytes)
+            {
+                ShowDeliveryIssue($"Файл больше {ChatMediaOptions.FormatByteLimit(maxVoiceBytes)}.");
+                return;
+            }
+
+            _media.ValidateVoiceSize(bytes.Length, _p2p.Settings.TrafficQuality);
             await _p2pSession!.SendFileAsync(VoiceFileName, bytes, VoiceMessageMime).ConfigureAwait(true);
             ClearDeliveryIssue();
         }
@@ -574,9 +746,40 @@ public partial class ChatDetailPage : ContentPage
 #endif
     }
 
+#if ANDROID
+    private void StartVoiceLimitTimer()
+    {
+        StopVoiceLimitTimer();
+        _voiceRecordStartUtc = DateTime.UtcNow;
+        var timer = Dispatcher.CreateTimer();
+        timer.Interval = TimeSpan.FromMilliseconds(400);
+        timer.Tick += (_, _) =>
+        {
+            if (!_isVoiceRecording)
+                return;
+            var maxSeconds = _media.GetMaxVoiceSeconds(_p2p.Settings.TrafficQuality);
+            if ((DateTime.UtcNow - _voiceRecordStartUtc).TotalSeconds < maxSeconds)
+                return;
+            timer.Stop();
+            _ = StopVoiceRecordingAndSendAsync();
+        };
+        _voiceLimitTimer = timer;
+        timer.Start();
+    }
+
+    private void StopVoiceLimitTimer()
+    {
+        if (_voiceLimitTimer == null)
+            return;
+        _voiceLimitTimer.Stop();
+        _voiceLimitTimer = null;
+    }
+#endif
+
     private async Task StopVoiceRecordingAndDiscardAsync()
     {
 #if ANDROID
+        StopVoiceLimitTimer();
         try
         {
             if (_voiceRecorder != null)
@@ -704,16 +907,16 @@ public partial class ChatDetailPage : ContentPage
                 return;
             }
 
-            if (bytes.Length > _media.MaxImageBytes)
+            var maxImageBytes = _media.GetMaxImageBytes(_p2p.Settings.TrafficQuality);
+            if (bytes.Length > maxImageBytes)
             {
-                var limKb = (_media.MaxImageBytes + 1023) / 1024;
                 var want = await DisplayAlert("Размер",
-                    $"Файл {(bytes.Length + 1023) / 1024} КБ больше лимита {limKb} КБ (настраивается в chat-media.json). Сжать изображение?",
+                    $"Файл {ChatMediaOptions.FormatByteLimit(bytes.Length)} больше лимита {ChatMediaOptions.FormatByteLimit(maxImageBytes)} (настраивается в chat-media.json). Сжать изображение?",
                     "Сжать",
                     "Отмена").ConfigureAwait(true);
                 if (!want)
                     return;
-                if (!ImageAttachmentCompressor.TryCompressToMaxBytes(bytes, _media.MaxImageBytes, out var compressed,
+                if (!ImageAttachmentCompressor.TryCompressToMaxBytes(bytes, maxImageBytes, out var compressed,
                         out var err))
                 {
                     await DisplayAlert("Сжатие", err ?? "Не удалось уложиться в лимит.", "OK").ConfigureAwait(true);
@@ -754,7 +957,9 @@ public partial class ChatDetailPage : ContentPage
         {
             var pick = await FilePicker.Default.PickAsync(new PickOptions
             {
-                PickerTitle = "Документ Word / LibreOffice (до 10 МБ)",
+                PickerTitle = "Документ Word / LibreOffice (до " +
+                              ChatMediaOptions.FormatByteLimit(
+                                  _media.GetMaxDocumentBytes(_p2p.Settings.TrafficQuality)) + ")",
                 FileTypes = OfficeDocFileTypes
             }).ConfigureAwait(true);
             if (pick == null)
@@ -786,10 +991,11 @@ public partial class ChatDetailPage : ContentPage
                 return;
             }
 
-            if (bytes.Length > _media.MaxDocumentBytes)
+            var maxDocumentBytes = _media.GetMaxDocumentBytes(_p2p.Settings.TrafficQuality);
+            if (bytes.Length > maxDocumentBytes)
             {
-                var limMb = (_media.MaxDocumentBytes + (1024 * 1024 - 1)) / (1024 * 1024);
-                await DisplayAlert("Размер", $"Файл больше {limMb} МБ (лимит maxDocumentBytes в chat-media.json).",
+                await DisplayAlert("Размер",
+                        $"Файл больше {ChatMediaOptions.FormatByteLimit(maxDocumentBytes)} (лимит maxDocumentBytes в chat-media.json).",
                         "OK")
                     .ConfigureAwait(true);
                 return;

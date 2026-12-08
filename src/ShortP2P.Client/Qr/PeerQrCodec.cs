@@ -82,13 +82,15 @@ public static class PeerQrCodec
             return false;
         }
 
-        try
+        if (!IdentityKeySerializer.TryDeserializePublic(p.K.Trim(), out var pub))
         {
-            _ = RsaKeySerializer.DeserializePublic(p.K.Trim());
+            error = "QR contains an invalid identity public key.";
+            return false;
         }
-        catch
+
+        if (!CompressedNetworkId.TryParseShortString(p.Id, out var nid) || !nid.MatchesIdentityPublicKey(pub))
         {
-            error = "QR contains an invalid RSA public key.";
+            error = "QR NetworkId does not match identity public key.";
             return false;
         }
 
@@ -120,7 +122,7 @@ public static class PeerQrCodec
 
     private static void TryAddQrHost(List<string> merged, HashSet<string> seen, string? s)
     {
-        if (string.IsNullOrWhiteSpace(s))
+        if (s is null || string.IsNullOrWhiteSpace(s))
             return;
         var t = s.Trim();
         if (!IPAddress.TryParse(t, out _))

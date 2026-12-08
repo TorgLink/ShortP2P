@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using ShortP2P.Auth.Data;
 using ShortP2P.Client.Data;
@@ -8,32 +9,11 @@ using SQLite;
 
 namespace ShortP2P.Client.Services;
 
-public sealed class ChatMessageAppendedEventArgs(int chatId, bool outgoing) : EventArgs
-{
-    public int ChatId { get; } = chatId;
-    public bool Outgoing { get; } = outgoing;
-}
-
-public sealed class ChatCreatedEventArgs(int chatId, bool remote) : EventArgs
-{
-    public int ChatId { get; } = chatId;
-    /// <summary>True — чат появился извне (invite / сервер), не создан вручную пользователем.</summary>
-    public bool Remote { get; } = remote;
-}
-
-public sealed class PeerPublicKeyChangedEventArgs : EventArgs
-{
-    public int ChatId { get; init; }
-    public string PeerNickname { get; init; } = "";
-    public string PeerNetworkIdShort { get; init; } = "";
-    public string PreviousSafetyNumber { get; init; } = "";
-    public string NewSafetyNumber { get; init; } = "";
-}
-
 public sealed class ChatRepository(AppDatabase appDatabase, PeerBlacklist? blacklist = null)
 {
     private readonly SemaphoreSlim _addChatGate = new(1, 1);
     private readonly AppDatabase _db = appDatabase ?? throw new global::System.ArgumentNullException(nameof(appDatabase));
+    private readonly ConcurrentDictionary<int, PendingPeerKeyChange> _pendingPeerKeyChanges = new();
     private int _seenPruneCounter;
 
     /// <summary>Список чатов на главном экране: обновить после входящего приглашения и т.п.</summary>
@@ -54,8 +34,11 @@ public sealed class ChatRepository(AppDatabase appDatabase, PeerBlacklist? black
     /// </summary>
     public event EventHandler<ChatCreatedEventArgs>? IncomingChatInvite;
 
-    /// <summary>Сохранённый публичный ключ пира заменён другим (возможный MITM).</summary>
+    /// <summary>Сохранённый публичный ключ пира заменён другим (после явного Accept).</summary>
     public event EventHandler<PeerPublicKeyChangedEventArgs>? PeerPublicKeyChanged;
+
+    /// <summary>Предложена смена ключа у уже закреплённого контакта — нужен диалог Accept/Reject.</summary>
+    public event EventHandler<PeerKeyChangeProposedEventArgs>? PeerKeyChangeProposed;
 
     public void NotifyChatListChanged() =>
         RaiseEvent(ChatListChanged, EventArgs.Empty);
@@ -169,7 +152,7 @@ public sealed class ChatRepository(AppDatabase appDatabase, PeerBlacklist? black
 
     public async Task<ChatEntity> AddChatAsync(int userId, string peerNickname, string peerNetworkIdShort,
         string peerRsaPublicJson, string peerHost, int peerPort, bool remote = false,
-        PeerKeySource? keySource = null)
+        PeerKeySource? keySource = null, bool isBot = false)
     {
         await _addChatGate.WaitAsync().ConfigureAwait(false);
         try
@@ -193,12 +176,14 @@ public sealed class ChatRepository(AppDatabase appDatabase, PeerBlacklist? black
                                          StringComparison.Ordinal) ||
                                      !string.Equals(existing.PeerKeySourceDetail ?? "",
                                          keySource.Value.Detail ?? "", StringComparison.Ordinal));
+                var botFlagChanged = isBot && !existing.IsBot;
                 var changed =
                     !string.Equals(mergedHost, existing.PeerHost, StringComparison.Ordinal) ||
                     existing.PeerPort != peerPort ||
                     !string.Equals(mergedEndpoints, existing.PeerEndpointsJson ?? "", StringComparison.Ordinal) ||
                     pubChanged ||
                     nickChanged ||
+                    botFlagChanged ||
                     (pubChanged && sourceChanged) ||
                     (existing.PeerKeySourceKind is null or "" && keySource.HasValue) ||
                     !string.IsNullOrEmpty(existing.RelayRouteBlob);
@@ -216,6 +201,8 @@ public sealed class ChatRepository(AppDatabase appDatabase, PeerBlacklist? black
                     existing.PeerRsaPublicJson = newPub;
                 if (nickChanged)
                     existing.PeerNickname = preferredNick;
+                if (isBot)
+                    existing.IsBot = true;
                 if (keySource.HasValue &&
                     (pubChanged || string.IsNullOrWhiteSpace(existing.PeerKeySourceKind)))
                 {
@@ -225,7 +212,7 @@ public sealed class ChatRepository(AppDatabase appDatabase, PeerBlacklist? black
 
                 existing.RelayRouteBlob = null;
                 existing.UpdatedUtcTicks = DateTime.UtcNow.Ticks;
-                if (nickChanged)
+                if (nickChanged || botFlagChanged)
                 {
                     var connUpdate = await _db.GetConnectionAsync().ConfigureAwait(false);
                     await connUpdate.UpdateAsync(existing).ConfigureAwait(false);
@@ -247,6 +234,7 @@ public sealed class ChatRepository(AppDatabase appDatabase, PeerBlacklist? black
                 PeerEndpointsJson = MergePeerEndpoints(null, peerHost, peerPort),
                 PeerKeySourceKind = keySource?.Kind,
                 PeerKeySourceDetail = keySource?.Detail,
+                IsBot = isBot,
                 UpdatedUtcTicks = DateTime.UtcNow.Ticks
             };
             await conn.InsertAsync(chat);
@@ -475,8 +463,161 @@ public sealed class ChatRepository(AppDatabase appDatabase, PeerBlacklist? black
         return true;
     }
 
+    /// <summary>
+    ///     Replace all peer endpoints of <paramref name="kind"/> (e.g. Meshtastic = 5) with
+    ///     <paramref name="ofKind"/>. Returns true when the stored JSON changed.
+    /// </summary>
+    public async Task<bool> ReplaceChatTransportEndpointsOfKindAsync(
+        int chatId, byte kind, IReadOnlyList<TransportAddress> ofKind)
+    {
+        var conn = await _db.GetConnectionAsync().ConfigureAwait(false);
+        var chat = await conn.FindAsync<ChatEntity>(chatId).ConfigureAwait(false);
+        if (chat == null)
+            return false;
+
+        var newEndpointsJson = PeerTransportEndpoints.ReplaceKind(PeerTransportEndpoints.Parse(chat), kind, ofKind);
+        if (string.Equals(newEndpointsJson, chat.PeerEndpointsJson ?? "", StringComparison.Ordinal))
+            return false;
+
+        chat.PeerEndpointsJson = newEndpointsJson;
+        chat.UpdatedUtcTicks = DateTime.UtcNow.Ticks;
+        await conn.UpdateAsync(chat).ConfigureAwait(false);
+        return true;
+    }
+
+    public Task UpdateChatDeliveryPathAsync(int chatId, int deliveryPath) =>
+        _db.WriteAsync(conn => conn.ExecuteAsync(
+            "UPDATE chats SET DeliveryPath = ? WHERE Id = ?", deliveryPath, chatId));
+
+    /// <summary>
+    /// Records that GET /bots already classified this peer as not a bot (or probe completed with no match).
+    /// </summary>
+    public async Task<bool> TryMarkBotCatalogCheckedAsync(int chatId)
+    {
+        var conn = await _db.GetConnectionAsync().ConfigureAwait(false);
+        var chat = await conn.FindAsync<ChatEntity>(chatId).ConfigureAwait(false);
+        if (chat == null || chat.BotCatalogChecked)
+            return false;
+
+        chat.BotCatalogChecked = true;
+        chat.UpdatedUtcTicks = DateTime.UtcNow.Ticks;
+        await conn.UpdateAsync(chat).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>Marks a chat as bot and refreshes its message public key when the catalog key changed.</summary>
+    /// <param name="catalogNetworkId">
+    /// When set, rewrites <see cref="ChatEntity.PeerNetworkIdShort"/> to the catalog NetworkId
+    /// (e.g. chat was stored under BotName).
+    /// </param>
+    public async Task<bool> TryApplyBotCatalogKeyAsync(
+        int chatId,
+        string messagePublicKey,
+        string? catalogNetworkId = null)
+    {
+        var pub = messagePublicKey?.Trim() ?? "";
+        if (pub.Length == 0)
+            return false;
+
+        var conn = await _db.GetConnectionAsync().ConfigureAwait(false);
+        var chat = await conn.FindAsync<ChatEntity>(chatId).ConfigureAwait(false);
+        if (chat == null)
+            return false;
+
+        var canonicalCatalogId = CanonicalPeerNetworkId(catalogNetworkId);
+        var idChanged = canonicalCatalogId.Length > 0 &&
+                        !PeerNetworkIdsEqual(chat.PeerNetworkIdShort, canonicalCatalogId);
+        var pubChanged = !SafetyNumber.PublicKeyJsonEquals(chat.PeerRsaPublicJson, pub);
+        var flagChanged = !chat.IsBot;
+        var checkedChanged = !chat.BotCatalogChecked;
+        if (!pubChanged && !flagChanged && !idChanged && !checkedChanged)
+            return false;
+
+        var previous = chat.PeerRsaPublicJson;
+        chat.IsBot = true;
+        chat.BotCatalogChecked = true;
+        chat.PeerRsaPublicJson = pub;
+        if (idChanged)
+            chat.PeerNetworkIdShort = canonicalCatalogId;
+        chat.PeerKeySourceKind = PeerKeySource.Server("bots").Kind;
+        chat.PeerKeySourceDetail = PeerKeySource.Server("bots").Detail;
+        chat.UpdatedUtcTicks = DateTime.UtcNow.Ticks;
+        await conn.UpdateAsync(chat).ConfigureAwait(false);
+        if (pubChanged && !string.IsNullOrWhiteSpace(previous))
+            RaisePeerPublicKeyChanged(chat, previous, pub);
+        return true;
+    }
+
+    public async Task SetPendingPeerKeyChangeAsync(int chatId, string publicKeyJson, string? nickname, string? host,
+        PeerKeySource? keySource = null)
+    {
+        var trimmed = publicKeyJson?.Trim() ?? "";
+        if (trimmed.Length == 0)
+            return;
+
+        var conn = await _db.GetConnectionAsync().ConfigureAwait(false);
+        var chat = await conn.FindAsync<ChatEntity>(chatId).ConfigureAwait(false);
+        if (chat == null)
+            return;
+
+        if (string.IsNullOrWhiteSpace(chat.PeerRsaPublicJson) ||
+            SafetyNumber.PublicKeyJsonEquals(chat.PeerRsaPublicJson, trimmed))
+        {
+            await UpdateChatP2pRouteAsync(chatId, host ?? chat.PeerHost, chat.PeerPort, chat.RelayRouteBlob, trimmed,
+                keySource, acceptKeyChange: true).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(nickname))
+                await TryUpdatePeerNicknameAsync(chatId, nickname).ConfigureAwait(false);
+            return;
+        }
+
+        _pendingPeerKeyChanges[chatId] = new PendingPeerKeyChange
+        {
+            PublicKeyJson = trimmed,
+            Nickname = nickname,
+            Host = host,
+            KeySource = keySource
+        };
+
+        // Keep reachability fresh even while the key is pending confirmation.
+        if (!string.IsNullOrWhiteSpace(host))
+        {
+            await UpdateChatP2pRouteAsync(chatId, host, chat.PeerPort, chat.RelayRouteBlob, peerRsaPublicJson: null,
+                keySource: null, acceptKeyChange: false).ConfigureAwait(false);
+        }
+
+        RaiseEvent(PeerKeyChangeProposed, new PeerKeyChangeProposedEventArgs
+        {
+            ChatId = chat.Id,
+            PeerNickname = chat.PeerNickname,
+            PeerNetworkIdShort = chat.PeerNetworkIdShort,
+            PreviousSafetyNumber = SafetyNumber.FromPublicKeyJsonOrEmpty(chat.PeerRsaPublicJson),
+            ProposedSafetyNumber = SafetyNumber.FromPublicKeyJsonOrEmpty(trimmed)
+        });
+    }
+
+    public async Task<bool> AcceptPendingPeerKeyChangeAsync(int chatId)
+    {
+        if (!_pendingPeerKeyChanges.TryRemove(chatId, out var pending))
+            return false;
+
+        var conn = await _db.GetConnectionAsync().ConfigureAwait(false);
+        var chat = await conn.FindAsync<ChatEntity>(chatId).ConfigureAwait(false);
+        if (chat == null)
+            return false;
+
+        var host = string.IsNullOrWhiteSpace(pending.Host) ? chat.PeerHost : pending.Host!;
+        await UpdateChatP2pRouteAsync(chatId, host, chat.PeerPort, chat.RelayRouteBlob, pending.PublicKeyJson,
+            pending.KeySource, acceptKeyChange: true).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(pending.Nickname))
+            await TryUpdatePeerNicknameAsync(chatId, pending.Nickname).ConfigureAwait(false);
+        return true;
+    }
+
+    public void RejectPendingPeerKeyChange(int chatId) =>
+        _pendingPeerKeyChanges.TryRemove(chatId, out _);
+
     public async Task UpdateChatP2pRouteAsync(int chatId, string peerHost, int peerPort, string? relayRouteBlob,
-        string? peerRsaPublicJson = null, PeerKeySource? keySource = null)
+        string? peerRsaPublicJson = null, PeerKeySource? keySource = null, bool acceptKeyChange = false)
     {
         var conn = await _db.GetConnectionAsync();
         var chat = await conn.FindAsync<ChatEntity>(chatId);
@@ -484,7 +625,9 @@ public sealed class ChatRepository(AppDatabase appDatabase, PeerBlacklist? black
         chat.PeerHost = peerHost.Trim();
         chat.PeerPort = peerPort;
         chat.PeerEndpointsJson = MergePeerEndpoints(chat, peerHost, peerPort);
-        chat.RelayRouteBlob = string.IsNullOrWhiteSpace(relayRouteBlob) ? null : relayRouteBlob.Trim();
+        chat.RelayRouteBlob = relayRouteBlob is null || string.IsNullOrWhiteSpace(relayRouteBlob)
+            ? null
+            : relayRouteBlob.Trim();
         if (peerRsaPublicJson != null)
         {
             var trimmed = peerRsaPublicJson.Trim();
@@ -492,6 +635,15 @@ public sealed class ChatRepository(AppDatabase appDatabase, PeerBlacklist? black
             {
                 var previous = chat.PeerRsaPublicJson;
                 var pubChanged = !SafetyNumber.PublicKeyJsonEquals(previous, trimmed);
+                if (pubChanged && !string.IsNullOrWhiteSpace(previous) && !acceptKeyChange)
+                {
+                    await SetPendingPeerKeyChangeAsync(chatId, trimmed, nickname: null, host: peerHost, keySource)
+                        .ConfigureAwait(false);
+                    chat.UpdatedUtcTicks = DateTime.UtcNow.Ticks;
+                    await conn.UpdateAsync(chat);
+                    return;
+                }
+
                 chat.PeerRsaPublicJson = trimmed;
                 if (keySource.HasValue &&
                     (pubChanged || string.IsNullOrWhiteSpace(chat.PeerKeySourceKind)))
@@ -530,6 +682,34 @@ public sealed class ChatRepository(AppDatabase appDatabase, PeerBlacklist? black
     /// Обновляет ник пира, если пришёл реальный ник (не пустой и не совпадающий с network id),
     /// а в БД сейчас пусто / network id / другой устаревший placeholder.
     /// </summary>
+    public async Task<bool> TrySetMlKemSessionVerifiedAsync(int chatId, bool verified)
+    {
+        var conn = await _db.GetConnectionAsync().ConfigureAwait(false);
+        var chat = await conn.FindAsync<ChatEntity>(chatId).ConfigureAwait(false);
+        if (chat == null)
+            return false;
+        if (chat.MlKemSessionVerified == verified)
+            return false;
+        chat.MlKemSessionVerified = verified;
+        chat.UpdatedUtcTicks = DateTime.UtcNow.Ticks;
+        await conn.UpdateAsync(chat).ConfigureAwait(false);
+        return true;
+    }
+
+    public async Task<bool> TrySetPeerAdvertisesMlKemAsync(int chatId, bool advertises)
+    {
+        var conn = await _db.GetConnectionAsync().ConfigureAwait(false);
+        var chat = await conn.FindAsync<ChatEntity>(chatId).ConfigureAwait(false);
+        if (chat == null)
+            return false;
+        if (chat.PeerAdvertisesMlKem == advertises)
+            return false;
+        chat.PeerAdvertisesMlKem = advertises;
+        chat.UpdatedUtcTicks = DateTime.UtcNow.Ticks;
+        await conn.UpdateAsync(chat).ConfigureAwait(false);
+        return true;
+    }
+
     public async Task<bool> TryUpdatePeerNicknameAsync(int chatId, string? peerNickname)
     {
         var conn = await _db.GetConnectionAsync().ConfigureAwait(false);
@@ -818,6 +998,52 @@ public sealed class ChatRepository(AppDatabase appDatabase, PeerBlacklist? black
         }).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Moves outgoing <see cref="MessageDeliveryStatus.Sent"/> rows in a chat back to
+    /// <see cref="MessageDeliveryStatus.Pending"/> and clears their server-message mappings
+    /// so they can be re-posted after a messenger-server cipher re-key.
+    /// </summary>
+    public async Task<IReadOnlyList<int>> RequeueSentOutgoingAsPendingAsync(int chatId)
+    {
+        if (chatId <= 0)
+            return Array.Empty<int>();
+
+        return await _db.WriteAsync(async conn =>
+        {
+            var rows = await conn.QueryAsync<IdOnlyRow>(
+                    "SELECT Id FROM messages WHERE ChatId = ? AND Outgoing = 1 AND DeliveryStatus = ? ORDER BY Id ASC",
+                    chatId,
+                    (int)MessageDeliveryStatus.Sent)
+                .ConfigureAwait(false);
+
+            if (rows.Count == 0)
+                return (IReadOnlyList<int>)Array.Empty<int>();
+
+            var ids = new List<int>(rows.Count);
+            foreach (var row in rows)
+            {
+                await conn.ExecuteAsync(
+                        "UPDATE messages SET DeliveryStatus = ? WHERE Id = ?",
+                        (int)MessageDeliveryStatus.Pending,
+                        row.Id)
+                    .ConfigureAwait(false);
+                ids.Add(row.Id);
+            }
+
+            await conn.ExecuteAsync(
+                    "DELETE FROM outgoing_server_messages WHERE ChatId = ?",
+                    chatId)
+                .ConfigureAwait(false);
+
+            return ids;
+        }).ConfigureAwait(false);
+    }
+
+    private sealed class IdOnlyRow
+    {
+        public int Id { get; set; }
+    }
+
     public async Task<int> AddMessageAsync(int chatId, bool outgoing, string text,
         MessageDeliveryStatus deliveryStatus = MessageDeliveryStatus.Delivered)
     {
@@ -961,7 +1187,8 @@ public sealed class ChatRepository(AppDatabase appDatabase, PeerBlacklist? black
         long transferSizeBytes,
         string transferHost,
         int transferPort,
-        long transferExpiresUtcTicks)
+        long transferExpiresUtcTicks,
+        int transferChunkCount = 0)
     {
         var text = string.IsNullOrWhiteSpace(displayText)
             ? (string.IsNullOrWhiteSpace(transferFileName) ? "[Входящее вложение]" : transferFileName.Trim())
@@ -986,7 +1213,8 @@ public sealed class ChatRepository(AppDatabase appDatabase, PeerBlacklist? black
                 TransferHost = transferHost?.Trim() ?? "",
                 TransferPort = transferPort,
                 TransferExpiresUtcTicks = transferExpiresUtcTicks,
-                TransferState = (int)ChatTransferState.AwaitingClick
+                TransferState = (int)ChatTransferState.AwaitingClick,
+                TransferChunkCount = Math.Max(0, transferChunkCount)
             };
             await conn.InsertAsync(msg).ConfigureAwait(false);
 
@@ -1171,6 +1399,18 @@ public sealed class ChatRepository(AppDatabase appDatabase, PeerBlacklist? black
             .ConfigureAwait(false);
     }
 
+    public async Task UpdateBotChunkLocatorAsync(int messageId, string host, int chunkCount, string sha256)
+    {
+        var conn = await _db.GetConnectionAsync().ConfigureAwait(false);
+        await conn.ExecuteAsync(
+                "UPDATE messages SET TransferHost = ?, TransferChunkCount = ?, TransferToken = ? WHERE Id = ?",
+                host?.Trim() ?? "",
+                Math.Max(0, chunkCount),
+                sha256?.Trim() ?? "",
+                messageId)
+            .ConfigureAwait(false);
+    }
+
     public async Task<ChatMessageEntity?> FindOutgoingTransferByIdAsync(int chatId, string transferId)
     {
         var id = transferId?.Trim() ?? "";
@@ -1240,7 +1480,30 @@ public sealed class ChatRepository(AppDatabase appDatabase, PeerBlacklist? black
 
         await conn.ExecuteAsync("DELETE FROM messages WHERE ChatId = ?", chatId).ConfigureAwait(false);
         await conn.DeleteAsync(chat).ConfigureAwait(false);
+        _pendingPeerKeyChanges.TryRemove(chatId, out _);
         NotifyChatListChanged();
         return true;
+    }
+
+    /// <summary>
+    ///     SHO-33: wipe all chats and messages for a user after identity migration (NetworkId changed).
+    /// </summary>
+    public async Task<int> DeleteAllChatsForUserAsync(int userId, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var conn = await _db.GetConnectionAsync().ConfigureAwait(false);
+        var chats = await conn.Table<ChatEntity>().Where(c => c.UserId == userId).ToListAsync()
+            .ConfigureAwait(false);
+        foreach (var chat in chats)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await conn.ExecuteAsync("DELETE FROM messages WHERE ChatId = ?", chat.Id).ConfigureAwait(false);
+            await conn.DeleteAsync(chat).ConfigureAwait(false);
+            _pendingPeerKeyChanges.TryRemove(chat.Id, out _);
+        }
+
+        if (chats.Count > 0)
+            NotifyChatListChanged();
+        return chats.Count;
     }
 }

@@ -26,8 +26,6 @@ public sealed class ChatForm : Form
     private const string FileDownloadHintAction = "Скачать";
     private const int MessagesPageSize = 15;
 
-    private const int MaxVoiceRecordSeconds = 120;
-
     private const int SB_VERT = 1;
     private const uint SIF_ALL = 0x17;
     private static readonly Color FileDownloadActionColor = Color.FromArgb(0, 102, 204);
@@ -141,6 +139,12 @@ public sealed class ChatForm : Form
         FlatStyle = FlatStyle.Flat
     };
 
+    private readonly Button _deliveryPath = new()
+    {
+        Text = "Путь: авто",
+        AutoSize = true
+    };
+
     private readonly ChatRepository _repo;
 
     private readonly Button _send = new()
@@ -206,6 +210,8 @@ public sealed class ChatForm : Form
         _emergencyUntrust.FlatAppearance.BorderSize = 0;
         _buttonTooltips.SetToolTip(_emergencyUntrust,
             "Срочно пометить текущий messenger-сервер как недоверенный и переключиться.");
+        _buttonTooltips.SetToolTip(_deliveryPath,
+            "Переключить доставку этого чата: сервер или mesh (UDP/BLE). Ручной выбор держится, пока не переключите обратно.");
 
         _peerInfoLabel.Text = PeerInfoText("Статус: офлайн");
         RefreshSafetyLabel();
@@ -215,17 +221,20 @@ public sealed class ChatForm : Form
             Dock = DockStyle.Top,
             AutoSize = true,
             Padding = new Padding(8, 6, 8, 2),
-            ColumnCount = 4,
+            ColumnCount = 5,
             RowCount = 1
         };
         top.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         top.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         top.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         top.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        top.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         top.Controls.Add(_peerInfoLabel, 0, 0);
         top.Controls.Add(_safetyNumberLabel, 1, 0);
-        top.Controls.Add(_emergencyUntrust, 2, 0);
-        top.Controls.Add(_clearChat, 3, 0);
+        top.Controls.Add(_deliveryPath, 2, 0);
+        top.Controls.Add(_emergencyUntrust, 3, 0);
+        top.Controls.Add(_clearChat, 4, 0);
+        _deliveryPath.Click += (_, _) => ShowDeliveryPathMenu();
         _emergencyUntrust.Click += async (_, _) => await OnEmergencyUntrustAsync().ConfigureAwait(true);
         _repo.PeerPublicKeyChanged += OnPeerPublicKeyChanged;
         _messengerServers.FailoverCompleted += OnMessengerServerFailover;
@@ -253,11 +262,10 @@ public sealed class ChatForm : Form
         bottom.Controls.Add(_attachDocument, 5, 0);
         bottom.Controls.Add(_send, 6, 0);
 
-        _buttonTooltips.SetToolTip(_attachVoice,
-            "Голосовое (Ogg Opus, моно): нажмите для начала записи, ещё раз — остановить и отправить. Битрейт зависит от режима экономии трафика.");
+        RefreshVoiceRecordTooltip();
         _buttonTooltips.SetToolTip(_attachImage, "Отправить изображение");
         _buttonTooltips.SetToolTip(_attachVideo,
-            "Отправить видео OGV (обычный: 320x240, экономия: 160x120, до 60 сек)");
+            $"Отправить видео OGV (обычный: 320x240, экономия: 160x120, до {VideoAttachHelper.MaxDurationSeconds} сек)");
         _buttonTooltips.SetToolTip(_attachCamera, "Записать видеосообщение с камеры");
         _buttonTooltips.SetToolTip(_attachDocument, "Отправить документ");
         _buttonTooltips.SetToolTip(_send, "Отправить сообщение");
@@ -295,6 +303,7 @@ public sealed class ChatForm : Form
         _attachCamera.Click += async (_, _) => await OnAttachCameraAsync().ConfigureAwait(true);
         _attachDocument.Click += async (_, _) => await OnAttachDocumentAsync().ConfigureAwait(true);
         _send.Click += async (_, _) => await OnSendAsync().ConfigureAwait(true);
+        _input.KeyDown += OnInputKeyDown;
         _techHandshake.Click += async (_, _) => await OnTechHandshakeAsync().ConfigureAwait(true);
         _techInvite.Click += async (_, _) => await OnTechInviteAsync().ConfigureAwait(true);
         _techPing.Click += async (_, _) => await OnTechPingAsync().ConfigureAwait(true);
@@ -314,6 +323,8 @@ public sealed class ChatForm : Form
         var fresh = await _repo.GetChatAsync(_chat.Id).ConfigureAwait(true) ?? _chat;
         _p2PSession = _p2PRuntime.GetSession(fresh, _user, _auth, _repo, uiSync);
         _p2PSession.MessagesChanged += OnP2pMessagesChanged;
+        _p2PSession.DeliveryPathChanged += OnDeliveryPathChanged;
+        _p2PSession.ActiveChannelChanged += OnActiveChannelChanged;
         if (!_p2PRuntime.IsChatSessionStarted(_chat.Id))
             try
             {
@@ -329,8 +340,97 @@ public sealed class ChatForm : Form
                     MessageBoxIcon.Warning);
             }
 
+        RefreshDeliveryPathButton();
+        RefreshSafetyLabel();
         await ReloadMessagesAsync().ConfigureAwait(true);
         RefreshPeerPresenceLabel();
+    }
+
+    private void RefreshDeliveryPathButton()
+    {
+        _deliveryPath.Text = _p2PSession == null
+            ? ChatP2PSession.DeliveryPathLabel(ChatDeliveryPath.Auto)
+            : ChatP2PSession.DeliveryPathLabel(_p2PSession.DeliveryPath);
+    }
+
+    private void ShowDeliveryPathMenu()
+    {
+        if (_p2PSession == null)
+            return;
+
+        var menu = new ContextMenuStrip();
+        ChatDeliveryPath? chosen = null;
+        menu.Items.Add("Сервер", null, (_, _) => chosen = ChatDeliveryPath.Server);
+        menu.Items.Add("Mesh (UDP/BLE)", null, (_, _) => chosen = ChatDeliveryPath.Mesh);
+        menu.Closed += (_, _) =>
+        {
+            // Dispose after Closed finishes — disposing inside Closed races ToolStripDropDown.CreateHandle.
+            var path = chosen;
+            void Finish()
+            {
+                menu.Dispose();
+                if (path != null)
+                    _ = ApplyDeliveryPathAsync(path.Value);
+            }
+
+            if (IsHandleCreated)
+                BeginInvoke(Finish);
+            else
+                Finish();
+        };
+        menu.Show(_deliveryPath, new Point(0, _deliveryPath.Height));
+    }
+
+    private async Task ApplyDeliveryPathAsync(ChatDeliveryPath path)
+    {
+        if (_p2PSession == null)
+            return;
+
+        _userActions.LogInformation("Chat {Peer}: switch delivery path to {Path}", _chat.PeerNickname, path);
+        try
+        {
+            await _p2PSession.SwitchDeliveryPathAsync(path).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Delivery path switch failed for chat {ChatId}", _chat.Id);
+            MessageBox.Show(this, ex.Message, "Путь доставки", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+
+        RefreshDeliveryPathButton();
+        RefreshSafetyLabel();
+    }
+
+    private void OnDeliveryPathChanged(object? sender, EventArgs e)
+    {
+        if (!IsHandleCreated || IsDisposed)
+            return;
+        try
+        {
+            BeginInvoke(() =>
+            {
+                RefreshDeliveryPathButton();
+                RefreshSafetyLabel();
+            });
+        }
+        catch (ObjectDisposedException)
+        {
+            // ignore
+        }
+    }
+
+    private void OnActiveChannelChanged(object? sender, EventArgs e)
+    {
+        if (!IsHandleCreated || IsDisposed)
+            return;
+        try
+        {
+            BeginInvoke(RefreshSafetyLabel);
+        }
+        catch (ObjectDisposedException)
+        {
+            // ignore
+        }
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
@@ -342,6 +442,8 @@ public sealed class ChatForm : Form
         if (_p2PSession != null)
         {
             _p2PSession.MessagesChanged -= OnP2pMessagesChanged;
+            _p2PSession.DeliveryPathChanged -= OnDeliveryPathChanged;
+            _p2PSession.ActiveChannelChanged -= OnActiveChannelChanged;
             _p2PSession = null;
         }
 
@@ -497,6 +599,14 @@ public sealed class ChatForm : Form
 
         try
         {
+            if (_p2PSession.IsMeshtasticPathActive)
+            {
+                MessageBox.Show(this,
+                    "Передача бинарных данных (голос, изображения, документы) по пути Meshtastic запрещена.",
+                    "Видео", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
             if (!VideoAttachHelper.TryGetMimeFromExtension(dlg.FileName, out _))
             {
                 MessageBox.Show(this, "Допустим только .ogv.", "Видео", MessageBoxButtons.OK,
@@ -505,7 +615,8 @@ public sealed class ChatForm : Form
             }
 
             var prepared = await VideoAttachHelper
-                .TryLoadAndValidateOgvAsync(dlg.FileName, _media.MaxDocumentBytes,
+                .TryLoadAndValidateOgvAsync(dlg.FileName,
+                    _media.GetMaxVideoBytes(_appSettings.Current.TrafficQuality),
                     _appSettings.Current.TrafficQuality)
                 .ConfigureAwait(true);
             if (!prepared.Success || prepared.Bytes == null || prepared.OutputFileName == null ||
@@ -517,7 +628,7 @@ public sealed class ChatForm : Form
             }
 
             _media.ValidateDocumentMime(prepared.OutputMime);
-            _media.ValidateDocumentSize(prepared.Bytes.Length);
+            _media.ValidateVideoSize(prepared.Bytes.Length, _appSettings.Current.TrafficQuality);
             await _p2PSession.SendFileAsync(prepared.OutputFileName, prepared.Bytes, prepared.OutputMime)
                 .ConfigureAwait(true);
             _userActions.LogInformation("Chat {Peer}: sent ogv video ({Bytes} bytes, {Mime})",
@@ -547,7 +658,7 @@ public sealed class ChatForm : Form
     private static string BuildOgvDialogTitle(TrafficQualityMode mode)
     {
         var (w, h) = mode.GetVideoResolution();
-        return $"Видео OGV ({w}x{h}, до 60 секунд)";
+        return $"Видео OGV ({w}x{h}, до {VideoAttachHelper.MaxDurationSeconds} секунд)";
     }
 
     private async Task OnAttachCameraAsync()
@@ -555,6 +666,14 @@ public sealed class ChatForm : Form
         if (_p2PSession == null)
             return;
         ClearDeliveryIssue();
+        if (_p2PSession.IsMeshtasticPathActive)
+        {
+            MessageBox.Show(this,
+                "Передача бинарных данных (голос, изображения, документы) по пути Meshtastic запрещена.",
+                "Видео", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
         using var win = new CameraRecordForm(_appSettings.Current.TrafficQuality,
             _appSettings.Current.VideoInputDeviceId);
         if (await win.ShowDialogAsync(this) != DialogResult.OK || win.Result == null)
@@ -563,7 +682,7 @@ public sealed class ChatForm : Form
         try
         {
             _media.ValidateDocumentMime(win.Result.MimeType);
-            _media.ValidateDocumentSize(win.Result.Bytes.Length);
+            _media.ValidateVideoSize(win.Result.Bytes.Length, _appSettings.Current.TrafficQuality);
             await _p2PSession.SendFileAsync(win.Result.FileName, win.Result.Bytes, win.Result.MimeType)
                 .ConfigureAwait(true);
             _userActions.LogInformation("Chat {Peer}: sent camera video ({Bytes} bytes, {Mime})",
@@ -593,6 +712,13 @@ public sealed class ChatForm : Form
         if (_p2PSession == null)
             return;
         ClearDeliveryIssue();
+        if (_p2PSession.IsMeshtasticPathActive)
+        {
+            MessageBox.Show(this,
+                "Передача бинарных данных (голос, изображения, документы) по пути Meshtastic запрещена.",
+                "Файл", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
 
         using var dlg = new OpenFileDialog
         {
@@ -627,18 +753,18 @@ public sealed class ChatForm : Form
                 return;
             }
 
-            if (bytes.Length > _media.MaxImageBytes)
+            var maxImageBytes = _media.GetMaxImageBytes(_appSettings.Current.TrafficQuality);
+            if (bytes.Length > maxImageBytes)
             {
-                var limKb = (_media.MaxImageBytes + 1023) / 1024;
                 var want = MessageBox.Show(this,
-                    $"Файл {(bytes.Length + 1023) / 1024} КБ больше лимита {limKb} КБ (настраивается в chat-media.json). Сжать изображение?",
+                    $"Файл {ChatMediaOptions.FormatByteLimit(bytes.Length)} больше лимита {ChatMediaOptions.FormatByteLimit(maxImageBytes)} (настраивается в chat-media.json). Сжать изображение?",
                     "Размер",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question,
                     MessageBoxDefaultButton.Button1);
                 if (want != DialogResult.Yes)
                     return;
-                if (!ImageAttachmentCompressor.TryCompressToMaxBytes(bytes, _media.MaxImageBytes, out var compressed,
+                if (!ImageAttachmentCompressor.TryCompressToMaxBytes(bytes, maxImageBytes, out var compressed,
                         out var err))
                 {
                     MessageBox.Show(this, err ?? "Не удалось уложиться в лимит.", "Сжатие", MessageBoxButtons.OK,
@@ -681,10 +807,19 @@ public sealed class ChatForm : Form
         if (_p2PSession == null)
             return;
         ClearDeliveryIssue();
+        if (_p2PSession.IsMeshtasticPathActive)
+        {
+            MessageBox.Show(this,
+                "Передача бинарных данных (голос, изображения, документы) по пути Meshtastic запрещена.",
+                "Файл", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
 
         using var dlg = new OpenFileDialog
         {
-            Title = "Документ Word / LibreOffice (до 10 МБ)",
+            Title = "Документ Word / LibreOffice (до " +
+                    ChatMediaOptions.FormatByteLimit(
+                        _media.GetMaxDocumentBytes(_appSettings.Current.TrafficQuality)) + ")",
             Filter =
                 "Документы|*.doc;*.docx;*.rtf;*.pdf;*.odt;*.ods;*.odp;*.odg;*.xlsx;*.xls;*.pptx;*.ppt|Все файлы|*.*",
             CheckFileExists = true
@@ -718,10 +853,12 @@ public sealed class ChatForm : Form
                 return;
             }
 
-            if (bytes.Length > _media.MaxDocumentBytes)
+            var maxDocumentBytes = _media.GetMaxDocumentBytes(_appSettings.Current.TrafficQuality);
+            if (bytes.Length > maxDocumentBytes)
             {
-                var limMb = (_media.MaxDocumentBytes + (1024 * 1024 - 1)) / (1024 * 1024);
-                MessageBox.Show(this, $"Файл больше {limMb} МБ (лимит в chat-media.json: maxDocumentBytes).", "Размер",
+                MessageBox.Show(this,
+                    $"Файл больше {ChatMediaOptions.FormatByteLimit(maxDocumentBytes)} (лимит в chat-media.json: maxDocumentBytes).",
+                    "Размер",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
@@ -753,12 +890,41 @@ public sealed class ChatForm : Form
         }
     }
 
+    private async void OnInputKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.KeyCode != Keys.Enter)
+            return;
+
+        // Ctrl+Enter inserts a newline; bare Enter sends the message.
+        if (e.Control)
+        {
+            e.SuppressKeyPress = true;
+            _input.SelectedText = "\n";
+            return;
+        }
+
+        if (e.Alt || e.Shift)
+            return;
+
+        e.SuppressKeyPress = true;
+        await OnSendAsync().ConfigureAwait(true);
+    }
+
     private async Task OnSendAsync()
     {
         var text = _input.Text.Trim();
         if (text.Length == 0 || _p2PSession == null)
             return;
         ClearDeliveryIssue();
+        if (_p2PSession.IsMeshtasticPathActive && text.Length > ChatP2PSession.MaxMeshtasticMessageChars)
+        {
+            var warn =
+                $"По пути Meshtastic текст не длиннее {ChatP2PSession.MaxMeshtasticMessageChars} символов. Сократите сообщение, чтобы отправить.";
+            MessageBox.Show(this, warn, "Отправка", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            ShowDeliveryIssue(warn);
+            return;
+        }
+
         try
         {
             await _p2PSession.SendTextAsync(text).ConfigureAwait(true);
@@ -834,10 +1000,22 @@ public sealed class ChatForm : Form
         }
     }
 
+    private int MaxVoiceRecordSeconds =>
+        _media.GetMaxVoiceSeconds(_appSettings.Current.TrafficQuality);
+
+    private void RefreshVoiceRecordTooltip()
+    {
+        var voiceBytes = ChatMediaOptions.FormatByteLimit(
+            _media.GetMaxVoiceBytes(_appSettings.Current.TrafficQuality));
+        _buttonTooltips.SetToolTip(_attachVoice,
+            $"Голосовое (Ogg Opus, моно, до {voiceBytes}, до {MaxVoiceRecordSeconds} сек): нажмите для начала записи, ещё раз — остановить и отправить. Битрейт зависит от режима экономии трафика.");
+    }
+
     private void OnAttachVoice()
     {
         if (_p2PSession == null)
             return;
+        RefreshVoiceRecordTooltip();
 
         if (_voiceWaveIn != null)
         {
@@ -852,6 +1030,14 @@ public sealed class ChatForm : Form
                 CleanupVoiceRecordingHardware();
             }
 
+            return;
+        }
+
+        if (_p2PSession.IsMeshtasticPathActive)
+        {
+            MessageBox.Show(this,
+                "Передача бинарных данных (голос, изображения, документы) по пути Meshtastic запрещена.",
+                "Голосовое", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
@@ -1032,7 +1218,16 @@ public sealed class ChatForm : Form
                 }
 
                 _media.ValidateDocumentMime(VoiceRecordHelper.VoiceMessageMime);
-                _media.ValidateDocumentSize(ogg.Length);
+                var maxVoiceBytes = _media.GetMaxVoiceBytes(_appSettings.Current.TrafficQuality);
+                if (ogg.Length > maxVoiceBytes)
+                {
+                    MessageBox.Show(this,
+                        $"Файл больше {ChatMediaOptions.FormatByteLimit(maxVoiceBytes)}.",
+                        "Голосовое", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+
+                _media.ValidateVoiceSize(ogg.Length, _appSettings.Current.TrafficQuality);
                 await _p2PSession!
                     .SendFileAsync(VoiceRecordHelper.VoiceFileName, ogg, VoiceRecordHelper.VoiceMessageMime)
                     .ConfigureAwait(true);
@@ -1302,7 +1497,8 @@ public sealed class ChatForm : Form
                     _auth.GetCurrentPublicKey(),
                     _chat.PeerNickname,
                     _chat.PeerRsaPublicJson),
-                _chat);
+                _chat,
+                _p2PSession);
         }
         catch
         {

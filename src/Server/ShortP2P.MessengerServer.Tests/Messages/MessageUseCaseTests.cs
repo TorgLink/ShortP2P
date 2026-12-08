@@ -34,7 +34,7 @@ public class SendMessageUseCaseTests
         var message = TestHarness.NewMessage("m1", "alice", "bob");
         await h.SendMessage().ExecuteAsync(new SendMessageCommand(message));
         await h.SendMessage().ExecuteAsync(new SendMessageCommand(
-            TestHarness.NewMessage("m1", "alice", "bob", ciphertext: "other")));
+            TestHarness.NewMessage("m1", "alice", "bob", ciphertext: "b3RoZXI=")));
 
         Assert.Equal("Y2lwaGVy", h.Stores.Messages["m1"].EncryptedDataBase64);
     }
@@ -63,24 +63,6 @@ public class SendMessageUseCaseTests
             h.SendMessage().ExecuteAsync(new SendMessageCommand(
                 TestHarness.NewMessage("m1", "alice", "bob"))));
         Assert.Equal("Unavailable", ex.Code);
-    }
-
-    [Fact]
-    public async Task ExecuteAsync_WhenFieldsMissing_ThrowsValidation()
-    {
-        var h = new TestHarness();
-        var ex = await Assert.ThrowsAsync<UseCaseException>(() =>
-            h.SendMessage().ExecuteAsync(new SendMessageCommand(
-                new Message
-                {
-                    MessageId = "",
-                    SrcNetworkId = "a",
-                    TgtNetworkId = "b",
-                    CreatedUtc = TestHarness.T0,
-                    UpdatedUtc = TestHarness.T0,
-                    EncryptedDataBase64 = "x"
-                })));
-        Assert.Equal("Validation", ex.Code);
     }
 
     [Fact]
@@ -172,6 +154,29 @@ public class SubmitDeliveryReceiptUseCaseTests
 
         Assert.True(h.Stores.Messages.ContainsKey("m1"));
         Assert.True(h.Stores.MessageInboxes.ContainsKey(("m1", TestIds.DeviceC)));
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_WhenNotifySenderFalse_ClearsInboxWithoutTicket()
+    {
+        var h = new TestHarness();
+        await h.Stores.StatusesRepo.UpsertAsync(new ClientStatuses
+        {
+            NetworkId = "bob",
+            DeviceId = TestIds.DeviceB,
+            Status = ClientOnlineStatus.Online,
+            CreatedAtUtc = TestHarness.T0
+        });
+
+        await h.SendMessage().ExecuteAsync(new SendMessageCommand(
+            TestHarness.NewMessage("m1", "alice", "bob")));
+
+        await h.SubmitDeliveryReceipt().ExecuteAsync(
+            new SubmitDeliveryReceiptCommand("bob", TestIds.DeviceB, "m1", TestHarness.T0, NotifySender: false));
+
+        Assert.False(h.Stores.DeliveryTickets.ContainsKey("m1"));
+        Assert.False(h.Stores.MessageInboxes.ContainsKey(("m1", TestIds.DeviceB)));
+        Assert.False(h.Stores.Messages.ContainsKey("m1"));
     }
 }
 

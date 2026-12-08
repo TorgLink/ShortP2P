@@ -5,7 +5,8 @@
              x:Class="ShortP2P.MauiApp.ChatDetailPage"
              Title="Chat">
     <ContentPage.ToolbarItems>
-        <ToolbarItem Text="Удалить" Order="Primary" Priority="0" Clicked="OnClearChatClicked" />
+        <ToolbarItem x:Name="PathModeItem" Text="Путь: авто" Order="Primary" Priority="0" Clicked="OnPathModeClicked" />
+        <ToolbarItem Text="Удалить" Order="Primary" Priority="1" Clicked="OnClearChatClicked" />
         <ToolbarItem Text="Image" Order="Primary" Priority="2" Clicked="OnAttachImageClicked" />
         <ToolbarItem Text="Document" Order="Primary" Priority="1" Clicked="OnAttachDocumentClicked" />
     </ContentPage.ToolbarItems>
@@ -64,9 +65,13 @@
         </Border>
         <Label x:Name="DeliveryIssueLabel" Grid.Row="3" TextColor="#B22222" IsVisible="False" LineBreakMode="WordWrap" />
         <Grid Grid.Row="4" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
-            <Entry x:Name="MessageEntry" Grid.Column="0" Placeholder="Message" MaxLength="32768" />
-            <Button x:Name="VoiceButton" Grid.Column="1" Text="Voice" Clicked="OnVoiceClicked" />
-            <Button Grid.Column="2" Text="Send" Clicked="OnSendClicked" />
+            <Editor x:Name="MessageEntry" Grid.Column="0" Placeholder="Message" MaxLength="32768"
+                    AutoSize="TextChanges" Keyboard="Chat"
+                    MinimumHeightRequest="48" MaximumHeightRequest="140"
+                    VerticalOptions="Center" />
+            <Button x:Name="VoiceButton" Grid.Column="1" Text="Voice" Clicked="OnVoiceClicked"
+                    VerticalOptions="Center" />
+            <Button Grid.Column="2" Text="Send" Clicked="OnSendClicked" VerticalOptions="Center" />
         </Grid>
     </Grid>
 </ContentPage>

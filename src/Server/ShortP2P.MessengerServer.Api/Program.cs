@@ -1,9 +1,11 @@
 using System.Text.Json.Serialization;
 using ShortP2P.MessengerServer.Api.DependencyInjection;
 using ShortP2P.MessengerServer.Api.Filters;
+using ShortP2P.MessengerServer.Api.Validation;
 using ShortP2P.MessengerServer.Auth.DependencyInjection;
 using ShortP2P.MessengerServer.Auth.LiteDB.DependencyInjection;
 using ShortP2P.MessengerServer.Contracts;
+using ShortP2P.MessengerServer.Infrastructure.BotTrust;
 using ShortP2P.MessengerServer.Infrastructure.HostPowers;
 using ShortP2P.MessengerServer.Infrastructure.Trust;
 using ShortP2P.MessengerServer.UseCases.Abstractions;
@@ -26,10 +28,13 @@ builder.Services
 
 builder.Services.Configure<MessengerInboxOptions>(
     builder.Configuration.GetSection(MessengerInboxOptions.Section));
+builder.Services.Configure<BotRateLimitOptions>(
+    builder.Configuration.GetSection(BotRateLimitOptions.Section));
 
 builder.Services.AddPersistence(builder.Configuration);
 builder.Services.AddHostPowersLiteDb(builder.Configuration);
 builder.Services.AddTrustSystemLiteDb(builder.Configuration);
+builder.Services.AddBotTrustLiteDb(builder.Configuration);
 
 builder.Services
     .AddAuth(builder.Configuration)
@@ -37,12 +42,20 @@ builder.Services
 
 builder.Services.AddServerCertificateReader();
 builder.Services.AddMessengerUseCases();
+builder.Services.AddMessengerFluentValidation();
 builder.Services.AddMessengerSwagger();
 builder.Services.AddScoped<PresenceTouchFilter>();
+builder.Services.AddSingleton<JsonBodyContentTypeFilter>();
 builder.Services.AddControllers(options =>
 {
+    options.Filters.AddService<FluentValidationFilter>();
     options.Filters.AddService<PresenceTouchFilter>();
-}).AddJsonOptions(o => o.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter()));
+    options.Filters.AddService<JsonBodyContentTypeFilter>();
+}).AddJsonOptions(o =>
+{
+    // System.Text.Json only — no Newtonsoft type-name handling / payload type execution.
+    o.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter());
+});
 
 var app = builder.Build();
 

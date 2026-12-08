@@ -11,6 +11,7 @@ using ShortP2P.Client.Qr;
 using ShortP2P.Client.Routing;
 using ShortP2P.Client.Services.MessengerServers;
 using ShortP2P.Client.Transceivers;
+using ShortP2P.Client.Transport;
 using ShortP2P.Discovery;
 using ShortP2P.Discovery.Ble;
 using ShortP2P.Discovery.Pings;
@@ -28,6 +29,7 @@ public sealed class UserP2pRuntime : IAsyncDisposable
 {
     private readonly AuthService _auth;
     private readonly IBleDiscoveredPeerStore? _bleDiscoveredPeerStore;
+    private readonly IAdditionalTransportProvider? _additionalTransports;
     private readonly IBluetoothTransportProvider? _bluetooth;
     private readonly ChatMediaOptions _chatMedia;
     private readonly ChatRepository _chats;
@@ -35,6 +37,7 @@ public sealed class UserP2pRuntime : IAsyncDisposable
 
     private readonly SemaphoreSlim _dataPortGate = new(1, 1);
     private readonly List<Task> _dataReceiveTasks = [];
+    private readonly HashSet<ITransport> _attachedAdditionalDataTransports = [];
 
     /// <summary>Сериализация старта сессии по discovery-пингу для одного чата (без await внутри lock).</summary>
     private readonly ConcurrentDictionary<int, SemaphoreSlim> _discoverySessionStartGates = new();
@@ -43,6 +46,7 @@ public sealed class UserP2pRuntime : IAsyncDisposable
     private readonly HashSet<string> _selfUdpAddresses = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly ChatSessionCache _sessionCache;
+    private readonly ILogger<UserP2pRuntime> _logger;
     private readonly ILoggerFactory _loggerFactory;
     private readonly P2pRoutingSettingsStore _store;
     private UserEntity? _currentDataPortUser;
@@ -68,7 +72,8 @@ public sealed class UserP2pRuntime : IAsyncDisposable
         ILoggerFactory? loggerFactory = null,
         MessengerServerSyncService? messengerServers = null,
         IPeerProfileStore? peerProfileStore = null,
-        ILocalPeerProfileSource? localPeerProfileSource = null)
+        ILocalPeerProfileSource? localPeerProfileSource = null,
+        IAdditionalTransportProvider? additionalTransports = null)
     {
         _store = store;
         _auth = auth;
@@ -79,26 +84,42 @@ public sealed class UserP2pRuntime : IAsyncDisposable
         _sessionCache = sessionCache;
         _cryptoSessionCache = cryptoSessionCache;
         _loggerFactory = loggerFactory ?? NullLoggerFactory.Instance;
+        _logger = _loggerFactory.CreateLogger<UserP2pRuntime>();
         _bluetooth = bluetooth;
+        _additionalTransports = additionalTransports;
         MessengerServers = messengerServers;
         PeerProfiles = peerProfileStore;
         LocalScan = new LocalNetworkScanner(Settings, udpTransportFactory, () => _bluetooth?.Current,
             additionalDiscoveryTransports, routeTableSnapshotSource, discoveryPingStore, blePeripheralScanner,
             bleDiscoveredPeerStore, bluetoothPresencePingTargetsProvider, peerProfileStore, localPeerProfileSource,
             _loggerFactory.CreateLogger("ShortP2P.Discovery.LocalNetworkScanner"));
-        if (MessengerServers != null)
+        
+        if (MessengerServers == null) return;
+        
+        LocalScan.PrioritizedExternalDiscoveryRound = async ct =>
         {
-            LocalScan.PrioritizedExternalDiscoveryRound = async ct =>
+            var remote = await MessengerServers.KeepAliveAndListRemoteClientsAsync(ct).ConfigureAwait(false);
+            var entries = remote.Select(ToDirectoryEntry).ToArray();
+            LocalScan.ApplyMessengerServerDirectory(entries);
+            await SyncChatNicknamesFromPresenceAsync(remote, ct).ConfigureAwait(false);
+            try
             {
-                var remote = await MessengerServers.KeepAliveAndListRemoteClientsAsync(ct).ConfigureAwait(false);
-                var entries = remote.Select(ToDirectoryEntry).ToArray();
-                LocalScan.ApplyMessengerServerDirectory(entries);
-                await SyncChatNicknamesFromPresenceAsync(remote, ct).ConfigureAwait(false);
-            };
-            LocalScan.RequestPeerProfileViaMessengerServer = (id, ct) =>
-                MessengerServers.RequestPeerProfileViaForwardAsync(id, ct);
-            MessengerServers.PeerAboutMeApplied = (id, about) => LocalScan.ApplyCachedAboutMe(id, about);
-        }
+                var bots = await MessengerServers.ProbeAndListRemoteBotsAsync(ct).ConfigureAwait(false);
+                LocalScan.ApplyBotDirectory(MessengerServerSyncService.ToBotDirectoryEntries(bots));
+                await MessengerServers.SyncBotKeysFromCatalogAsync(bots, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "GetBots discovery round failed");
+            }
+        };
+        LocalScan.RequestPeerProfileViaMessengerServer = (id, ct) =>
+            MessengerServers.RequestPeerProfileViaForwardAsync(id, ct);
+        MessengerServers.PeerAboutMeApplied = (id, about) => LocalScan.ApplyCachedAboutMe(id, about);
     }
 
     /// <summary>Optional HTTPS messenger-server sync (long-poll inbox, ChatRequest, messages).</summary>
@@ -158,12 +179,22 @@ public sealed class UserP2pRuntime : IAsyncDisposable
     /// <summary>UDP-транспорт data-порта (для отправки invite-replies/control в адрес пира).</summary>
     public UdpTransport? DataUdp { get; private set; }
 
+    /// <summary>
+    ///     True when UDP transport is enabled and both the invite listener and the data socket came up.
+    ///     False after a bind/start failure — callers should use the BLE / messenger-server workaround.
+    /// </summary>
+    public bool IsUdpTransportEstablished =>
+        Settings.EnableUdpTransport && DataUdp != null && Invite != null;
+
     public P2pRoutingSettings Settings { get; } = new();
 
     /// <summary>Shared compress/send queue for images, video and documents (see <see cref="BinarySendScheduler"/>).</summary>
     public BinarySendScheduler BinarySends { get; } = new();
 
     public ITransport? BluetoothTransport => _bluetooth?.Current;
+
+    /// <summary>Optional host transports beyond UDP/Bluetooth (e.g. LoRa/Meshtastic).</summary>
+    public IAdditionalTransportProvider? AdditionalTransports => _additionalTransports;
 
     /// <summary>
     ///     Сканирование LAN: presence UDP 17501; wire discovery (gossip / маршруты)
@@ -182,7 +213,8 @@ public sealed class UserP2pRuntime : IAsyncDisposable
             BluetoothTransport = BluetoothTransport,
             BluetoothAdapterMac = Settings.SelectedBluetoothAdapterMac,
             StopInviteListenerAsync = StopInviteListenerAsync,
-            EnsureInviteListenerAsync = EnsureInviteListenerRunningAsync
+            EnsureInviteListenerAsync = EnsureInviteListenerRunningAsync,
+            ResolveOutboundTransport = destination => _additionalTransports?.ResolveOutbound(destination)
         };
 
     public async ValueTask DisposeAsync()
@@ -199,6 +231,16 @@ public sealed class UserP2pRuntime : IAsyncDisposable
             s => s.ApplyChatRow(chat));
     }
 
+    /// <summary>
+    /// Fan out EnableMlKem changes to live chat sessions (advertise + mutual verify / re-establish).
+    /// </summary>
+    public void NotifyMlKemSettingChanged()
+    {
+        ShortP2P.Crypto.MlKemCrypto.SetFeatureEnabled(Settings.EnableMlKem);
+        foreach (var session in _sessionCache.SnapshotSessions())
+            _ = session.OnLocalMlKemSettingChangedAsync();
+    }
+
     public bool IsChatSessionStarted(int chatId)
     {
         return _sessionCache.IsStarted(chatId);
@@ -207,6 +249,45 @@ public sealed class UserP2pRuntime : IAsyncDisposable
     public void MarkChatSessionStarted(int chatId)
     {
         _sessionCache.MarkStarted(chatId);
+    }
+
+    /// <summary>
+    ///     TRL-7: push local AboutMe + Avatar to every chat contact (best-effort; mesh and/or messenger server).
+    /// </summary>
+    public async Task BroadcastLocalUserInfoToContactsAsync(CancellationToken cancellationToken = default)
+    {
+        var user = _auth.CurrentUser;
+        if (user == null)
+            return;
+
+        IReadOnlyList<ChatEntity> chats;
+        try
+        {
+            chats = await _chats.ListChatsAsync(user.Id).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "UserInfo broadcast: failed to list chats");
+            return;
+        }
+
+        foreach (var chat in chats)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                if (await _chats.IsPeerBlockedAsync(user.Id, chat.PeerNetworkIdShort, cancellationToken)
+                        .ConfigureAwait(false))
+                    continue;
+
+                var session = GetSession(chat, user, _auth, _chats, null);
+                await session.SendLocalUserInfoAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogDebug(ex, "UserInfo broadcast to chat {ChatId} failed (best-effort)", chat.Id);
+            }
+        }
     }
 
     /// <summary>Останавливает и снимает P2P-сессию для удалённого из БД чата.</summary>
@@ -296,25 +377,77 @@ public sealed class UserP2pRuntime : IAsyncDisposable
         try
         {
             if (_dataPortMultiplexer != null && _currentDataPortUser?.Id == user.Id)
+            {
+                await AttachAdditionalDataTransportsAsync(cancellationToken).ConfigureAwait(false);
                 return;
+            }
             await StopDataPortCoreAsync(cancellationToken).ConfigureAwait(false);
             _dataCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 
-            DataUdp = UdpTransportFactory.Acquire(IPAddress.Any, user.DataUdpPort);
-            await DataUdp.StartAsync(cancellationToken).ConfigureAwait(false);
+            var inbound = new List<ITransport>();
+            if (Settings.EnableUdpTransport)
+            {
+                try
+                {
+                    var udp = UdpTransportFactory.Acquire(IPAddress.Any, user.DataUdpPort);
+                    DataUdp = udp;
+                    await DataUdp.StartAsync(cancellationToken).ConfigureAwait(false);
+                    inbound.Add(DataUdp);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex,
+                        "Error while establishing connection by UDP on data port {Port}", user.DataUdpPort);
+                    if (DataUdp != null)
+                    {
+                        var failed = DataUdp;
+                        DataUdp = null;
+                        try
+                        {
+                            await UdpTransportFactory.ReleaseAsync(failed, CancellationToken.None)
+                                .ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            // ignore
+                        }
+                    }
+                }
+            }
 
-            var inbound = new List<ITransport> { DataUdp };
             var bluetooth = BluetoothTransport;
-            if (bluetooth != null)
+            if (bluetooth != null && Settings.EnableBluetoothTransport)
                 try
                 {
                     await bluetooth.StartAsync(cancellationToken).ConfigureAwait(false);
                     inbound.Add(bluetooth);
                 }
-                catch
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     // bluetooth subsystem optional
+                    _logger.LogDebug(ex, "BLE data transport did not start");
                 }
+
+            if (_additionalTransports != null)
+                foreach (var extra in _additionalTransports.GetDataTransports())
+                {
+                    if (extra == null || inbound.Contains(extra))
+                        continue;
+                    try
+                    {
+                        await extra.StartAsync(cancellationToken).ConfigureAwait(false);
+                        inbound.Add(extra);
+                        _attachedAdditionalDataTransports.Add(extra);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        _logger.LogDebug(ex, "Additional data transport kind {Kind} did not start", extra.Kind);
+                    }
+                }
+
+            if (inbound.Count == 0)
+                throw new InvalidOperationException(
+                    "Error while establishing connection by UDP, and BLE / additional transports are not available.");
 
             _dataPortMultiplexer = new DataPortMultiplexer(ResolveDataOutboundTransport);
             _dataPortMultiplexer.BleNetworkId.GotData += OnBleNetworkIdReceived;
@@ -343,8 +476,37 @@ public sealed class UserP2pRuntime : IAsyncDisposable
         {
             TransportKind.Udp when Settings.EnableUdpTransport => DataUdp,
             TransportKind.Bluetooth when Settings.EnableBluetoothTransport => BluetoothTransport,
-            _ => null
+            _ => _additionalTransports?.ResolveOutbound(destination)
         };
+    }
+
+    /// <summary>
+    ///     Hot-attach host transports (e.g. LoRa) that appeared after the data port was already up.
+    /// </summary>
+    private async Task AttachAdditionalDataTransportsAsync(CancellationToken cancellationToken)
+    {
+        if (_additionalTransports == null || _dataPortMultiplexer == null || _dataCts == null)
+            return;
+
+        var dataToken = _dataCts.Token;
+        foreach (var extra in _additionalTransports.GetDataTransports())
+        {
+            if (extra == null || !_attachedAdditionalDataTransports.Add(extra))
+                continue;
+            try
+            {
+                await extra.StartAsync(cancellationToken).ConfigureAwait(false);
+                var transport = extra;
+                var mux = _dataPortMultiplexer;
+                _dataReceiveTasks.Add(Task.Run(() => DataPortReceiveLoopAsync(transport, mux, dataToken),
+                    dataToken));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _attachedAdditionalDataTransports.Remove(extra);
+                _logger.LogDebug(ex, "Late attach of additional transport kind {Kind} failed", extra.Kind);
+            }
+        }
     }
 
     private async Task StopDataPortCoreAsync(CancellationToken cancellationToken)
@@ -385,6 +547,7 @@ public sealed class UserP2pRuntime : IAsyncDisposable
             }
 
         _dataReceiveTasks.Clear();
+        _attachedAdditionalDataTransports.Clear();
 
         if (DataUdp != null)
         {
@@ -535,19 +698,34 @@ public sealed class UserP2pRuntime : IAsyncDisposable
         }
     }
 
-    private static async Task DataPortReceiveLoopAsync(ITransport transport, DataPortMultiplexer multiplexer,
+    /// <summary>
+    ///     Data-port receive loop. Host-provided transports (e.g. LoRa/Meshtastic) multiplex chat frames and
+    ///     invite frames (0x30) on one channel: invites are routed to <see cref="HandleAdditionalInviteAsync" />
+    ///     instead of the handshake/cipher multiplexer, which would drop them.
+    /// </summary>
+    private async Task DataPortReceiveLoopAsync(ITransport transport, DataPortMultiplexer multiplexer,
         CancellationToken cancellationToken)
     {
         try
         {
             await foreach (var msg in transport.Inbound.ReadAllAsync(cancellationToken).ConfigureAwait(false))
-                multiplexer.HandleIncoming(msg);
+            {
+                if (IsInviteFromAdditionalTransport(transport, msg))
+                    _ = Task.Run(() => HandleAdditionalInviteAsync(msg.Payload, msg.RemoteAddress));
+                else
+                    multiplexer.HandleIncoming(msg);
+            }
         }
         catch (OperationCanceledException)
         {
             // expected on stop
         }
     }
+
+    private static bool IsInviteFromAdditionalTransport(ITransport transport, TransportReceiveMessage msg) =>
+        transport.Kind is not (TransportKind.Udp or TransportKind.Bluetooth)
+        && msg.Payload.Length > 0
+        && msg.Payload.Span[0] == ChatInviteCodec.FrameChatInvite;
 
     private async Task HandleInviteAsync(InviteMessage invite, CancellationToken cancellationToken)
     {
@@ -560,24 +738,10 @@ public sealed class UserP2pRuntime : IAsyncDisposable
                 return;
 
             // Не проталкивать cancellationToken в TryAccept: при остановке слушателя иначе можно прервать AddChat по пути.
-            await IncomingChatInviteHandler.TryAcceptAsync(invite.RawPayload, _auth, _chats,
+            await AcceptInviteCoreAsync(invite.RawPayload, invite.RemoteAddress,
                 async (payload, dest, _) => await udp.SendAsync(payload, dest, CancellationToken.None)
                     .ConfigureAwait(false),
-                invite.RemoteAddress,
-                Settings,
-                Settings.EnableBluetoothTransport ? Settings.SelectedBluetoothAdapterMac : null,
-                CancellationToken.None).ConfigureAwait(false);
-
-            var user = _auth.CurrentUser;
-            if (user == null)
-                return;
-            var peerShort = invite.InitiatorNetworkId.ToShortString();
-            if (await _chats.IsPeerBlockedAsync(user.Id, peerShort, cancellationToken).ConfigureAwait(false))
-                return;
-            var chat = await _chats.FindChatByPeerNetworkIdAsync(user.Id, peerShort).ConfigureAwait(false);
-            if (chat == null)
-                return;
-            await TryEnsureChatSessionStartedAsync(chat.Id, null, cancellationToken).ConfigureAwait(false);
+                cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -587,6 +751,77 @@ public sealed class UserP2pRuntime : IAsyncDisposable
         {
             // safety: подписчик никогда не должен ронять цикл приёма транспивера
         }
+    }
+
+    /// <summary>
+    ///     Invite arrived on a host transport (e.g. LoRa/Meshtastic): accept it and send the reply
+    ///     invite back over the same transport kind.
+    /// </summary>
+    private async Task HandleAdditionalInviteAsync(ReadOnlyMemory<byte> payload, TransportAddress remoteAddress)
+    {
+        try
+        {
+            await AcceptInviteCoreAsync(payload, remoteAddress, SendInviteReplyViaAdditionalTransportAsync,
+                CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // ignore
+        }
+        catch (Exception ex)
+        {
+            // safety: цикл приёма host-транспорта не должен падать
+            _logger.LogWarning(ex, "Failed to accept an invite from an additional transport (kind {Kind})",
+                remoteAddress.Kind);
+        }
+    }
+
+    private async Task AcceptInviteCoreAsync(ReadOnlyMemory<byte> datagram, TransportAddress remoteAddress,
+        Func<ReadOnlyMemory<byte>, TransportAddress, CancellationToken, Task>? sendInviteReplyAsync,
+        CancellationToken cancellationToken)
+    {
+        if (!ChatInviteCodec.TryParse(datagram.Span, out var initiator, out _, out _, out _, out _))
+        {
+            _logger.LogTrace("Dropped a malformed invite frame from kind {Kind}", remoteAddress.Kind);
+            return;
+        }
+
+        await IncomingChatInviteHandler.TryAcceptAsync(datagram, _auth, _chats,
+            sendInviteReplyAsync,
+            remoteAddress,
+            Settings,
+            Settings.EnableBluetoothTransport ? Settings.SelectedBluetoothAdapterMac : null,
+            CancellationToken.None).ConfigureAwait(false);
+
+        _logger.LogInformation("Incoming chat invite from {Peer} via transport kind {Kind} accepted",
+            initiator.ToShortString(), remoteAddress.Kind);
+
+        var user = _auth.CurrentUser;
+        if (user == null)
+            return;
+        var peerShort = initiator.ToShortString();
+        if (await _chats.IsPeerBlockedAsync(user.Id, peerShort, cancellationToken).ConfigureAwait(false))
+            return;
+        var chat = await _chats.FindChatByPeerNetworkIdAsync(user.Id, peerShort).ConfigureAwait(false);
+        if (chat == null)
+            return;
+
+        if (_sessionCache.IsStarted(chat.Id) && _sessionCache.TryGetSession(chat.Id, out var session))
+        {
+            await session.HandlePeerInviteResyncAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        await TryEnsureChatSessionStartedAsync(chat.Id, null, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task SendInviteReplyViaAdditionalTransportAsync(ReadOnlyMemory<byte> payload,
+        TransportAddress destination, CancellationToken cancellationToken)
+    {
+        var transport = _additionalTransports?.ResolveOutbound(destination);
+        if (transport == null)
+            throw new InvalidOperationException($"No outbound transport for destination kind {destination.Kind}.");
+        await transport.SendAsync(payload, destination, CancellationToken.None).ConfigureAwait(false);
     }
 
     private void RefreshSelfUdpAddresses()
@@ -693,14 +928,37 @@ public sealed class UserP2pRuntime : IAsyncDisposable
         Settings.SuggestBluetoothPairing = persisted.SuggestBluetoothPairing;
         Settings.TrafficQuality = persisted.TrafficQuality;
         Settings.AdvertisedPeerCapabilities = persisted.AdvertisedPeerCapabilities | PresencePeerCapabilities.Chat;
+        Settings.VisibleForSearch = persisted.VisibleForSearch;
+        Settings.EnableMlKem = persisted.EnableMlKem;
+        ShortP2P.Crypto.MlKemCrypto.SetFeatureEnabled(Settings.EnableMlKem);
+        if (MessengerServers != null)
+            MessengerServers.Manager.VisibleForSearch = Settings.VisibleForSearch;
         _bluetooth?.SetLocalNetworkId(CompressedNetworkId.FromShortString(user.NetworkIdShort));
         _bluetooth?.ApplySettings(Settings);
 
         // Инвайты (отдельный UDP) должны работать даже если presence/LAN bind на Android не удался.
-        await EnsureInviteListenerRunningAsync(user, cancellationToken).ConfigureAwait(false);
+        // SHO-10: a failed invite bind must not skip BLE and messenger servers.
+        try
+        {
+            await EnsureInviteListenerRunningAsync(user, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Error while establishing connection by UDP (invite listener)");
+        }
 
         // Data UDP + handshake/cipher транспиверы на user.DataUdpPort.
-        await EnsureDataPortRunningAsync(user, cancellationToken).ConfigureAwait(false);
+        // UDP bind failure keeps BLE (when enabled) and still starts messenger servers below.
+        try
+        {
+            await EnsureDataPortRunningAsync(user, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Error while establishing connection by UDP (data port)");
+        }
+
+        MessengerServers?.Start();
 
         try
         {
@@ -714,6 +972,7 @@ public sealed class UserP2pRuntime : IAsyncDisposable
             // LAN presence can fail (bind denied) while invite/data UDP already work.
             // Still start messenger-server long-poll so send/receive via servers stays up.
             MessengerServers?.Start();
+            await PushSearchVisibilityAsync(cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -725,6 +984,17 @@ public sealed class UserP2pRuntime : IAsyncDisposable
         }
 
         MessengerServers?.Start();
+        await PushSearchVisibilityAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Best-effort sync of local VisibleForSearch to all known messenger servers.</summary>
+    public Task PushSearchVisibilityAsync(CancellationToken cancellationToken = default)
+    {
+        var servers = MessengerServers;
+        if (servers == null)
+            return Task.CompletedTask;
+        servers.Manager.VisibleForSearch = Settings.VisibleForSearch;
+        return servers.ChangeVisibilityOnAllServersAsync(Settings.VisibleForSearch, cancellationToken);
     }
 
     private void OnDiscoveryPingReceived(object? sender, DiscoveryPingReceivedEventArgs e)
@@ -768,7 +1038,7 @@ public sealed class UserP2pRuntime : IAsyncDisposable
     ///     Обновление маршрута из пинга; старт сессии выполняется отдельно
     ///     <see cref="TryEnsureChatSessionStartedAsync" />.
     /// </summary>
-    private async Task ApplyDiscoveryPingRouteAsync(ChatEntity chat, TransportKind pingKind, string seenDirect,
+    private async Task ApplyDiscoveryPingRouteAsync(ChatEntity chat, byte pingKind, string seenDirect,
         CancellationToken cancellationToken)
     {
         if (!string.IsNullOrEmpty(chat.RelayRouteBlob))
@@ -862,7 +1132,9 @@ public sealed class UserP2pRuntime : IAsyncDisposable
             _discoveryHooked = false;
             try
             {
-                await _presencePingWorkCts?.CancelAsync();
+                var presenceCts = _presencePingWorkCts;
+                if (presenceCts != null)
+                    await presenceCts.CancelAsync().ConfigureAwait(false);
             }
             catch
             {

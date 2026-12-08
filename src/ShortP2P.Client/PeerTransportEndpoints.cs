@@ -18,10 +18,10 @@ public static class PeerTransportEndpoints
                 var list = new List<TransportAddress>(arr.Count);
                 foreach (var x in arr)
                 {
-                    if (!Enum.IsDefined(typeof(TransportKind), (byte)x.K))
+                    if (x.K is < byte.MinValue or > byte.MaxValue)
                         continue;
                     var data = Convert.FromBase64String(x.D);
-                    list.Add(new TransportAddress((TransportKind)x.K, data));
+                    list.Add(new TransportAddress((byte)x.K, data));
                 }
 
                 if (list.Count > 0)
@@ -51,6 +51,23 @@ public static class PeerTransportEndpoints
     {
         var list = endpoints.Where(e => e.Kind != TransportKind.Bluetooth).ToList();
         list.Add(bluetoothEndpoint);
+        return Serialize(list);
+    }
+
+    /// <summary>Replace all endpoints of <paramref name="kind"/> with <paramref name="replacements"/> (same kind expected).</summary>
+    public static string ReplaceKind(IEnumerable<TransportAddress> endpoints, byte kind,
+        IEnumerable<TransportAddress> replacements)
+    {
+        var list = endpoints.Where(e => e.Kind != kind).ToList();
+        foreach (var ep in replacements)
+        {
+            if (ep.Kind != kind)
+                continue;
+            if (list.Any(x => x.Kind == ep.Kind && x.Data.AsSpan().SequenceEqual(ep.Data)))
+                continue;
+            list.Add(ep);
+        }
+
         return Serialize(list);
     }
 

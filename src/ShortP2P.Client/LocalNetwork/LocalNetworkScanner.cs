@@ -53,6 +53,7 @@ public sealed class LocalNetworkScanner(
     private readonly ConcurrentDictionary<string, TransportAddress> _bluetoothTargets = new();
 
     private readonly ConcurrentDictionary<CompressedNetworkId, DiscoveredLocalPeer> _entries = new();
+    private readonly ConcurrentDictionary<CompressedNetworkId, byte> _messengerClientIds = new();
     private readonly Func<ITransport?>? _getBluetoothTransport = getBluetoothTransport;
     private readonly ILogger _logger = logger ?? NullLogger.Instance;
     private readonly ConcurrentDictionary<long, CompressedNetworkId> _pendingProfileNonces = new();
@@ -152,6 +153,9 @@ public sealed class LocalNetworkScanner(
         Require.NotNull(clients);
         var localPeer = _localPeer;
         var keepIds = new HashSet<CompressedNetworkId>();
+        var changed = false;
+        foreach (var key in _messengerClientIds.Keys.ToArray())
+            _messengerClientIds.TryRemove(key, out _);
 
         foreach (var entry in clients)
         {
@@ -161,6 +165,7 @@ public sealed class LocalNetworkScanner(
                 continue;
 
             keepIds.Add(id);
+            _messengerClientIds[id] = 0;
             var lastSeen = entry.LastSeenUtc == default
                 ? DateTimeOffset.UtcNow
                 : entry.LastSeenUtc.ToUniversalTime();
@@ -172,9 +177,14 @@ public sealed class LocalNetworkScanner(
                 TransportKind.MessengerServer,
                 lastSeen,
                 PresencePingCodec.DefaultDataUdpPort,
-                MessengerServerOnline: entry.Online);
+                MessengerServerOnline: entry.Online,
+                AboutMe: entry.AboutMe ?? "",
+                IsBot: entry.IsBot);
+            _entries.TryGetValue(id, out var before);
             var stored = _entries.AddOrUpdate(id, peer, (_, existing) => MergeDiscoveredPeers(existing, peer));
-            if (entry.Online && stored.TransportKind == TransportKind.MessengerServer)
+            if (before is null || IsVisibleDirectoryChange(before, stored))
+                changed = true;
+            if (entry.Online && stored.TransportKind == TransportKind.MessengerServer && !stored.IsBot)
                 SchedulePeerProfileRequest(stored);
         }
 
@@ -182,13 +192,76 @@ public sealed class LocalNetworkScanner(
         {
             if (kv.Value.TransportKind != TransportKind.MessengerServer)
                 continue;
-            if (keepIds.Contains(kv.Key))
+            if (keepIds.Contains(kv.Key) || kv.Value.IsBot)
                 continue;
-            _entries.TryRemove(kv.Key, out _);
+            if (_entries.TryRemove(kv.Key, out _))
+                changed = true;
         }
 
         RebuildSnapshot();
-        ClientsChanged?.Invoke(this, EventArgs.Empty);
+        if (changed)
+            ClientsChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>
+    /// Replaces bot rows from GET /bots. Bot-only messenger placeholders not in <paramref name="bots"/> are removed.
+    /// A LAN/client row that is no longer a bot keeps its place and loses <see cref="DiscoveredLocalPeer.IsBot"/>.
+    /// </summary>
+    public void ApplyBotDirectory(IReadOnlyList<MessengerServerDirectoryEntry> bots)
+    {
+        Require.NotNull(bots);
+        var localPeer = _localPeer;
+        var keepIds = new HashSet<CompressedNetworkId>();
+        var changed = false;
+
+        foreach (var entry in bots)
+        {
+            if (!CompressedNetworkId.TryParseShortString(entry.NetworkIdShort, out var id) || id.IsEmpty)
+                continue;
+            if (localPeer != null && id == localPeer.NetworkId)
+                continue;
+
+            keepIds.Add(id);
+            var nick = string.IsNullOrWhiteSpace(entry.Nickname) ? "" : entry.Nickname.Trim();
+            var about = entry.AboutMe?.Trim() ?? "";
+            var pub = entry.MessagePublicKey?.Trim() ?? "";
+            var peer = new DiscoveredLocalPeer(
+                id,
+                nick,
+                MessengerServerPlaceholderAddress,
+                TransportKind.MessengerServer,
+                DateTimeOffset.UtcNow,
+                PresencePingCodec.DefaultDataUdpPort,
+                MessengerServerOnline: false,
+                AboutMe: about,
+                IsBot: true,
+                MessagePublicKey: pub);
+            _entries.TryGetValue(id, out var before);
+            var stored = _entries.AddOrUpdate(id, peer, (_, existing) => MergeDiscoveredPeers(existing, peer));
+            if (before is null || IsVisibleDirectoryChange(before, stored))
+                changed = true;
+        }
+
+        foreach (var kv in _entries.ToArray())
+        {
+            if (!kv.Value.IsBot || keepIds.Contains(kv.Key))
+                continue;
+
+            if (kv.Value.TransportKind == TransportKind.MessengerServer &&
+                !_messengerClientIds.ContainsKey(kv.Key))
+            {
+                if (_entries.TryRemove(kv.Key, out _))
+                    changed = true;
+                continue;
+            }
+
+            _entries[kv.Key] = kv.Value with { IsBot = false };
+            changed = true;
+        }
+
+        RebuildSnapshot();
+        if (changed)
+            ClientsChanged?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>
@@ -392,6 +465,8 @@ public sealed class LocalNetworkScanner(
     public async Task SendUnicastPresencePingAsync(TransportAddress bluetoothDestination,
         CancellationToken cancellationToken = default)
     {
+        if (!routingSettings.VisibleForSearch)
+            return;
         if (bluetoothDestination.Kind != TransportKind.Bluetooth)
             return;
         if (!IsTransportEnabled(TransportKind.Bluetooth))
@@ -443,7 +518,7 @@ public sealed class LocalNetworkScanner(
                && _secondaryPresenceTransports.Any(t => t.Kind == TransportKind.Bluetooth);
     }
 
-    private bool IsTransportEnabled(TransportKind kind)
+    private bool IsTransportEnabled(byte kind)
     {
         return kind switch
         {
@@ -566,9 +641,15 @@ public sealed class LocalNetworkScanner(
     private static DiscoveredLocalPeer MergeDiscoveredPeers(DiscoveredLocalPeer existing, DiscoveredLocalPeer incoming)
     {
         var lastSeen = incoming.LastSeenUtc > existing.LastSeenUtc ? incoming.LastSeenUtc : existing.LastSeenUtc;
-        var nick = !string.IsNullOrEmpty(existing.Nickname) ? existing.Nickname : incoming.Nickname;
+        var nick = incoming.IsBot && !string.IsNullOrEmpty(incoming.Nickname)
+            ? incoming.Nickname
+            : !string.IsNullOrEmpty(existing.Nickname) ? existing.Nickname : incoming.Nickname;
         var serverOnline = existing.MessengerServerOnline || incoming.MessengerServerOnline;
         var aboutMe = !string.IsNullOrEmpty(incoming.AboutMe) ? incoming.AboutMe : existing.AboutMe;
+        var isBot = existing.IsBot || incoming.IsBot;
+        var messagePublicKey = !string.IsNullOrEmpty(incoming.MessagePublicKey)
+            ? incoming.MessagePublicKey
+            : existing.MessagePublicKey;
 
         if (existing.TransportKind is TransportKind.Udp or TransportKind.Bluetooth &&
             incoming.TransportKind == TransportKind.MessengerServer)
@@ -578,7 +659,9 @@ public sealed class LocalNetworkScanner(
                 LastSeenUtc = lastSeen,
                 Nickname = nick,
                 MessengerServerOnline = incoming.MessengerServerOnline,
-                AboutMe = aboutMe
+                AboutMe = aboutMe,
+                IsBot = isBot,
+                MessagePublicKey = messagePublicKey
             };
         }
 
@@ -590,7 +673,9 @@ public sealed class LocalNetworkScanner(
                 LastSeenUtc = lastSeen,
                 Nickname = string.IsNullOrEmpty(incoming.Nickname) ? existing.Nickname : incoming.Nickname,
                 MessengerServerOnline = existing.MessengerServerOnline,
-                AboutMe = aboutMe
+                AboutMe = aboutMe,
+                IsBot = isBot,
+                MessagePublicKey = messagePublicKey
             };
         }
 
@@ -601,20 +686,26 @@ public sealed class LocalNetworkScanner(
                 LastSeenUtc = lastSeen,
                 Nickname = nick,
                 MessengerServerOnline = serverOnline,
-                AboutMe = aboutMe
+                AboutMe = aboutMe,
+                IsBot = isBot,
+                MessagePublicKey = messagePublicKey
             },
             TransportKind.Bluetooth when incoming.TransportKind == TransportKind.Udp => incoming with
             {
                 LastSeenUtc = lastSeen,
                 Nickname = string.IsNullOrEmpty(incoming.Nickname) ? existing.Nickname : incoming.Nickname,
                 MessengerServerOnline = serverOnline,
-                AboutMe = aboutMe
+                AboutMe = aboutMe,
+                IsBot = isBot,
+                MessagePublicKey = messagePublicKey
             },
             _ => (incoming.LastSeenUtc >= existing.LastSeenUtc ? incoming : existing) with
             {
                 Nickname = nick,
                 MessengerServerOnline = serverOnline,
-                AboutMe = aboutMe
+                AboutMe = aboutMe,
+                IsBot = isBot,
+                MessagePublicKey = messagePublicKey
             }
         };
     }
@@ -985,6 +1076,11 @@ public sealed class LocalNetworkScanner(
         var localPeer = _localPeer;
         if (localPeer == null)
             return true;
+
+        // Hidden from search: consume the probe without advertising ourselves.
+        if (!routingSettings.VisibleForSearch)
+            return true;
+
         var myId = localPeer.NetworkId;
 
         if (sender == myId)
@@ -1041,11 +1137,61 @@ public sealed class LocalNetworkScanner(
         discoveryPingStore?.Write(
             new PeerIdentity(peer.Nickname, peer.NetworkId, peer.PeerDataUdpPort),
             peer.SourceAddress, peer.LastSeenUtc);
-        _entries.AddOrUpdate(peer.NetworkId, peer, (_, existing) => MergeDiscoveredPeers(existing, peer));
+
+        _entries.TryGetValue(peer.NetworkId, out var before);
+        var merged = _entries.AddOrUpdate(peer.NetworkId, peer, (_, existing) => MergeDiscoveredPeers(existing, peer));
         if (_scanSessionActive)
             return;
+
+        // Always refresh snapshot LastSeen; raise ClientsChanged only on visible directory changes
+        // or when a peer returns after a quiet gap (online transition) — not on every presence tick.
         RebuildSnapshot();
+        if (!ShouldRaiseClientsChanged(before, merged))
+            return;
         ClientsChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>
+    ///     True for new peers, identity/route/profile changes, or a return after
+    ///     <see cref="DirectoryNotifyQuietPeriod"/> — not for LastSeen-only refreshes.
+    /// </summary>
+    private bool ShouldRaiseClientsChanged(DiscoveredLocalPeer? before, DiscoveredLocalPeer after)
+    {
+        if (before is null)
+            return true;
+        if (IsVisibleDirectoryChange(before, after))
+            return true;
+        return DateTimeOffset.UtcNow - before.LastSeenUtc > DirectoryNotifyQuietPeriod;
+    }
+
+    private TimeSpan DirectoryNotifyQuietPeriod =>
+        TimeSpan.FromTicks(Math.Max(
+            TimeSpan.FromSeconds(15).Ticks,
+            routingSettings.LinkTechnology.GetPresencePingPeriod(routingSettings.TrafficQuality).Ticks * 2));
+
+    private static bool IsVisibleDirectoryChange(DiscoveredLocalPeer before, DiscoveredLocalPeer after)
+    {
+        if (before.TransportKind != after.TransportKind)
+            return true;
+        if (before.PeerDataUdpPort != after.PeerDataUdpPort)
+            return true;
+        if (before.MessengerServerOnline != after.MessengerServerOnline)
+            return true;
+        if (before.IsBot != after.IsBot)
+            return true;
+        if (before.AdvertisedLinkTechnology != after.AdvertisedLinkTechnology)
+            return true;
+        if (before.AdvertisedCapabilities != after.AdvertisedCapabilities)
+            return true;
+        if (!string.Equals(before.Nickname, after.Nickname, StringComparison.Ordinal))
+            return true;
+        if (!string.Equals(before.AboutMe, after.AboutMe, StringComparison.Ordinal))
+            return true;
+        if (!string.Equals(before.MessagePublicKey, after.MessagePublicKey, StringComparison.Ordinal))
+            return true;
+        if (before.SourceAddress.Kind != after.SourceAddress.Kind)
+            return true;
+        return !before.SourceAddress.Data.AsSpan().SequenceEqual(after.SourceAddress.Data);
     }
 
     private void RebuildSnapshot()
@@ -1073,7 +1219,7 @@ public sealed class LocalNetworkScanner(
         try
         {
             var pub = LocalIPv4Resolver.TryGetPublicIpv4(TimeSpan.FromSeconds(1));
-            if (!string.IsNullOrWhiteSpace(pub))
+            if (pub is not null && !string.IsNullOrWhiteSpace(pub))
                 RememberUdpPresenceTarget(pub.Trim());
         }
         catch
@@ -1100,6 +1246,10 @@ public sealed class LocalNetworkScanner(
                 // servers / external discovery must not block UDP/BT rounds
             }
         }
+
+        // Still refresh GetClients directory above; do not advertise presence when hidden.
+        if (!routingSettings.VisibleForSearch)
+            return;
 
         var localPeer = _localPeer;
         var presenceUdp = _presenceUdp;

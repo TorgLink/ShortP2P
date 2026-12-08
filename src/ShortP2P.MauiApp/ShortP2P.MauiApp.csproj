@@ -14,8 +14,8 @@
 
         <ApplicationTitle>ShortP2P</ApplicationTitle>
         <ApplicationId>com.shortp2p.mauiapp</ApplicationId>
-        <ApplicationDisplayVersion>0.1</ApplicationDisplayVersion>
-        <ApplicationVersion>1</ApplicationVersion>
+        <ApplicationDisplayVersion>0.2.0</ApplicationDisplayVersion>
+        <ApplicationVersion>8</ApplicationVersion>
 
         <WindowsPackageType>None</WindowsPackageType>
 
@@ -45,8 +45,9 @@
     </ItemGroup>
 
     <ItemGroup>
-        <MauiIcon Include="Resources\AppIcon\appicon.svg" ForegroundFile="Resources\AppIcon\appiconfg.svg" Color="#512BD4" />
-        <MauiSplashScreen Include="Resources\Splash\splash.svg" Color="#512BD4" BaseSize="128,128" />
+        <!-- Same file as background and foreground so the resizer tracks logo.png. No Color: transparent pixels stay transparent. Link keeps the appicon/splash resource names. -->
+        <MauiIcon Include="Resources\AppIcon\logo.png" ForegroundFile="Resources\AppIcon\logo.png" Link="appicon.png" />
+        <MauiSplashScreen Include="Resources\AppIcon\logo.png" Link="splash.png" />
         <MauiImage Include="Resources\Images\*" />
         <MauiImage Update="Resources\Images\dotnet_bot.png" Resize="True" BaseSize="300,185" />
         <MauiFont Include="Resources\Fonts\*" />

@@ -1,6 +1,8 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using ShortP2P.Auth;
+using ShortP2P.Client.ProfileBackup;
+using ShortP2P.Client.Services;
 
 namespace ShortP2P.WinForms;
 
@@ -10,11 +12,12 @@ public sealed class LoginForm : Form
     private readonly Button _btnCancel = new() { Text = "Exit", DialogResult = DialogResult.Cancel };
     private readonly Button _btnLogin = new() { Text = "Login", DialogResult = DialogResult.None };
     private readonly Button _btnRegister = new() { Text = "Register" };
+    private readonly Button _btnImport = new() { Text = "Импорт профиля…" };
     private readonly ILogger<LoginForm> _logger;
     private readonly TextBox _nick = new() { PlaceholderText = "Nickname" };
     private readonly TextBox _pass = new() { PlaceholderText = "Password", UseSystemPasswordChar = true };
     private readonly IServiceProvider _services;
-    private readonly ILogger<UserAction> _userActions;
+    private readonly ILogger<UserAction> _userLogs;
 
     public LoginForm(AuthService auth, IServiceProvider services, ILogger<LoginForm> logger,
         ILogger<UserAction> userActions)
@@ -22,7 +25,7 @@ public sealed class LoginForm : Form
         _auth = auth;
         _services = services;
         _logger = logger;
-        _userActions = userActions;
+        _userLogs = userActions;
         Text = "ShortP2P — Login";
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -51,6 +54,7 @@ public sealed class LoginForm : Form
             { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, WrapContents = false };
         buttons.Controls.Add(_btnLogin);
         buttons.Controls.Add(_btnRegister);
+        buttons.Controls.Add(_btnImport);
         buttons.Controls.Add(_btnCancel);
         layout.Controls.Add(buttons, 0, 2);
         Controls.Add(layout);
@@ -70,11 +74,12 @@ public sealed class LoginForm : Form
 
         _btnLogin.Click += async (_, _) => await OnLoginAsync().ConfigureAwait(true);
         _btnRegister.Click += OnRegisterClicked;
+        _btnImport.Click += async (_, _) => await OnImportAsync().ConfigureAwait(true);
         Load += async (_, _) => await TryRestoreAsync().ConfigureAwait(true);
         FormClosing += (_, e) =>
         {
             if (e.CloseReason == CloseReason.UserClosing && DialogResult == DialogResult.Cancel)
-                _userActions.LogInformation("Login: exit");
+                _userLogs.LogInformation("Login: exit");
         };
     }
 
@@ -82,7 +87,8 @@ public sealed class LoginForm : Form
     {
         if (await _auth.TryRestoreSessionAsync().ConfigureAwait(true) && _auth.CurrentUser != null)
         {
-            _userActions.LogInformation("Login: session restored for {Nickname}", _auth.CurrentUser.Nickname);
+            await ApplyIdentityMigrationIfNeededAsync().ConfigureAwait(true);
+            _userLogs.LogInformation("Login: session restored for {Nickname}", _auth.CurrentUser.Nickname);
             DialogResult = DialogResult.OK;
             Close();
         }
@@ -95,23 +101,53 @@ public sealed class LoginForm : Form
         var (ok, err) = await _auth.LoginAsync(nick, pass).ConfigureAwait(true);
         if (!ok)
         {
-            _userActions.LogInformation("Login: failed for nickname {Nickname}", nick);
+            _userLogs.LogInformation("Login: failed for nickname {Nickname}", nick);
             _logger.LogWarning("Login failed for {Nickname}: {Reason}", nick, err);
             MessageBox.Show(this, err ?? "Login failed.", "Login", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
 
-        _userActions.LogInformation("Login: success for nickname {Nickname}", nick);
+        await ApplyIdentityMigrationIfNeededAsync().ConfigureAwait(true);
+        _userLogs.LogInformation("Login: success for nickname {Nickname}", nick);
         DialogResult = DialogResult.OK;
         Close();
     }
 
+    private async Task ApplyIdentityMigrationIfNeededAsync()
+    {
+        try
+        {
+            var chats = _services.GetRequiredService<ChatRepository>();
+            var migration = await IdentityMigrationApplier.ApplyPendingAsync(_auth, chats, _logger)
+                .ConfigureAwait(true);
+            if (migration != null)
+                MessageBox.Show(this, migration, "Identity upgraded", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Identity migration after login");
+        }
+    }
+
     private void OnRegisterClicked(object? sender, EventArgs e)
     {
-        _userActions.LogInformation("Login: open register");
+        _userLogs.LogInformation("Login: open register");
         using var reg = _services.GetRequiredService<RegisterForm>();
         if (reg.ShowDialog(this) != DialogResult.OK)
             return;
+        DialogResult = DialogResult.OK;
+        Close();
+    }
+
+    private async Task OnImportAsync()
+    {
+        _userLogs.LogInformation("Login: import profile from .tlp");
+        var backup = _services.GetRequiredService<ProfileBackupService>();
+        if (!await ProfileFileShare.ImportProfileAsync(this, _auth, backup, _logger).ConfigureAwait(true))
+            return;
+
+        // DialogResult.OK lets Program.cs open MainChatsForm, which starts UserP2pRuntime
+        // (LAN + MessengerServerSyncService) for the restored user — same as a password login.
         DialogResult = DialogResult.OK;
         Close();
     }

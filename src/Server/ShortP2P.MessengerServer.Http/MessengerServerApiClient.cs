@@ -36,6 +36,19 @@ public sealed class MessengerServerApiClient(
         return login;
     }
 
+    public async Task ChangeVisibilityAsync(
+        ChangeVisibilityRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNull(request);
+
+        using var response = await httpClient
+            .PostAsync(ApiRoutes.ChangeVisibility, MessengerServerJson.ToJsonContent(request), cancellationToken)
+            .ConfigureAwait(false);
+
+        await MessengerServerJson.EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+    }
+
     public async Task<ServerCertificateResponse> GetServerCertificateAsync(
         CancellationToken cancellationToken = default)
     {
@@ -143,6 +156,65 @@ public sealed class MessengerServerApiClient(
         await MessengerServerJson.EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task PutBlobChunkAsync(
+        string blobId,
+        int chunkIndex,
+        string targetNetworkId,
+        int totalChunks,
+        long totalBytes,
+        ReadOnlyMemory<byte> ciphertext,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNullOrWhiteSpace(blobId);
+        Require.NotNullOrWhiteSpace(targetNetworkId);
+        if (chunkIndex < 0)
+            throw new ArgumentOutOfRangeException(nameof(chunkIndex));
+
+        var url =
+            $"{BlobLimits.BlobChunk(blobId, chunkIndex)}" +
+            $"?targetNetworkId={Uri.EscapeDataString(targetNetworkId.Trim())}" +
+            $"&totalChunks={totalChunks}&totalBytes={totalBytes}";
+        using var content = new ByteArrayContent(ciphertext.ToArray());
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
+        using var request = new HttpRequestMessage(HttpMethod.Put, url) { Content = content };
+        request.Headers.TryAddWithoutValidation(BlobLimits.TargetNetworkIdHeader, targetNetworkId.Trim());
+
+        using var response = await httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        await MessengerServerJson.EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<BlobChunkManifestDto> GetBlobChunkManifestAsync(
+        string blobId,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNullOrWhiteSpace(blobId);
+
+        using var response = await httpClient
+            .GetAsync(BlobLimits.BlobChunks(blobId), cancellationToken)
+            .ConfigureAwait(false);
+        return await MessengerServerJson
+            .ReadJsonAsync<BlobChunkManifestDto>(response, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<byte[]> GetBlobChunkAsync(
+        string blobId,
+        int chunkIndex,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNullOrWhiteSpace(blobId);
+        if (chunkIndex < 0)
+            throw new ArgumentOutOfRangeException(nameof(chunkIndex));
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, BlobLimits.BlobChunk(blobId, chunkIndex));
+        request.Headers.Accept.ParseAdd("application/octet-stream");
+        using var response = await httpClient
+            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+            .ConfigureAwait(false);
+        await MessengerServerJson.EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+        return await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+    }
+
     public async Task SubmitDeliveryReceiptAsync(
         DeliveryReceiptRequest request,
         CancellationToken cancellationToken = default)
@@ -191,6 +263,47 @@ public sealed class MessengerServerApiClient(
 
         return await MessengerServerJson
             .ReadJsonAsync<ClientPresenceDto[]>(response, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<BotCatalogDto>> GetBotsAsync(CancellationToken cancellationToken = default)
+    {
+        using var response = await httpClient
+            .GetAsync(ApiRoutes.Bots, cancellationToken)
+            .ConfigureAwait(false);
+
+        return await MessengerServerJson
+            .ReadJsonAsync<BotCatalogDto[]>(response, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<BotVersionDto> GetBotVersionAsync(
+        string botNetworkId,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNullOrWhiteSpace(botNetworkId);
+
+        using var response = await httpClient
+            .GetAsync(ApiRoutes.BotVersion(botNetworkId), cancellationToken)
+            .ConfigureAwait(false);
+
+        return await MessengerServerJson
+            .ReadJsonAsync<BotVersionDto>(response, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<BotCommandsDto> GetBotCommandsAsync(
+        string botNetworkId,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNullOrWhiteSpace(botNetworkId);
+
+        using var response = await httpClient
+            .GetAsync(ApiRoutes.BotCommands(botNetworkId), cancellationToken)
+            .ConfigureAwait(false);
+
+        return await MessengerServerJson
+            .ReadJsonAsync<BotCommandsDto>(response, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -266,6 +379,62 @@ public sealed class MessengerServerApiClient(
         using var response = await httpClient
             .PostAsync(ApiRoutes.TrustClaim, MessengerServerJson.ToJsonContent(body), cancellationToken)
             .ConfigureAwait(false);
+        await MessengerServerJson.EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<BotWaitForMessagesResponse> WaitForBotMessagesAsync(
+        BotWaitForMessagesRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNull(request);
+
+        using var response = await httpClient
+            .PostAsync(ApiRoutes.BotClientWaitForMessages, MessengerServerJson.ToJsonContent(request), cancellationToken)
+            .ConfigureAwait(false);
+
+        return await MessengerServerJson
+            .ReadJsonAsync<BotWaitForMessagesResponse>(response, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<BotSendMessageResponse> SendMessageToBotAsync(
+        BotSendMessageRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNull(request);
+
+        using var response = await httpClient
+            .PostAsync(ApiRoutes.BotClientSendMessage, MessengerServerJson.ToJsonContent(request), cancellationToken)
+            .ConfigureAwait(false);
+
+        return await MessengerServerJson
+            .ReadJsonAsync<BotSendMessageResponse>(response, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task SubmitBotMessageReceiptAsync(
+        BotMessageReceiptRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNull(request);
+
+        using var response = await httpClient
+            .PostAsync(ApiRoutes.BotClientReceipts, MessengerServerJson.ToJsonContent(request), cancellationToken)
+            .ConfigureAwait(false);
+
+        await MessengerServerJson.EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task ClaimBotAsync(
+        ClaimBotRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNull(request);
+
+        using var response = await httpClient
+            .PostAsync(ApiRoutes.BotClaim, MessengerServerJson.ToJsonContent(request), cancellationToken)
+            .ConfigureAwait(false);
+
         await MessengerServerJson.EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
     }
 

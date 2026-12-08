@@ -71,6 +71,12 @@ public class BlobUseCaseTests
     }
 
     [Fact]
+    public void MaxCiphertextBytes_CoversSixtyMebibyteVideoPlusEnvelope()
+    {
+        Assert.Equal(60 * 1024 * 1024 + 2 * 1024 * 1024, PutBlobUseCase.MaxCiphertextBytes);
+    }
+
+    [Fact]
     public async Task Put_WhenCiphertextTooLarge_ThrowsValidation()
     {
         var h = new TestHarness();

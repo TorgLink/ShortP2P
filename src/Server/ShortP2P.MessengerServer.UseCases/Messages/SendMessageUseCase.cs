@@ -1,3 +1,4 @@
+using ShortP2P.MessengerServer.Domain;
 using ShortP2P.MessengerServer.UseCases.Abstractions;
 using ShortP2P.MessengerServer.UseCases.Inbox;
 
@@ -12,16 +13,17 @@ public sealed class SendMessageUseCase(
 {
     public async Task ExecuteAsync(SendMessageCommand command, CancellationToken cancellationToken = default)
     {
-        var message = command.Message ?? throw UseCaseException.Validation("Message is required.");
+        var raw = command.Message ?? throw UseCaseException.Validation("Message is required.");
 
-        if (string.IsNullOrWhiteSpace(message.MessageId) ||
-            string.IsNullOrWhiteSpace(message.SrcNetworkId) ||
-            string.IsNullOrWhiteSpace(message.TgtNetworkId) ||
-            string.IsNullOrWhiteSpace(message.EncryptedDataBase64))
+        var message = new Message
         {
-            throw UseCaseException.Validation(
-                "MessageId, srcNetworkId, tgtNetworkId and encryptedDataBase64 are required.");
-        }
+            MessageId = raw.MessageId.Trim(),
+            SrcNetworkId = raw.SrcNetworkId.Trim(),
+            TgtNetworkId = raw.TgtNetworkId.Trim(),
+            CreatedUtc = raw.CreatedUtc,
+            UpdatedUtc = raw.UpdatedUtc,
+            EncryptedDataBase64 = raw.EncryptedDataBase64.Trim()
+        };
 
         StorageAccess.EnsureAnyStoreEnabled(options);
 

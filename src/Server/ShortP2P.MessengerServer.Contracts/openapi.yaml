@@ -232,6 +232,113 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /api/v1/blobs/{blobId}/chunks/{chunkIndex}:
+    put:
+      operationId: putBlobChunk
+      summary: Store one 50 KB ciphertext chunk of a bot attachment
+      tags: [Blobs]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: blobId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: chunkIndex
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: targetNetworkId
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: totalChunks
+          in: query
+          required: true
+          schema:
+            type: integer
+        - name: totalBytes
+          in: query
+          required: true
+          schema:
+            type: integer
+            format: int64
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '202':
+          description: Accepted. The same bytes for this index may be sent again.
+        '409':
+          description: This index already stores different bytes
+        '507':
+          description: Sender is a bot and the server has no room for this upload
+    get:
+      operationId: getBlobChunk
+      summary: Download one ciphertext chunk
+      tags: [Blobs]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: blobId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: chunkIndex
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Chunk bytes
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+
+  /api/v1/blobs/{blobId}/chunks:
+    get:
+      operationId: getBlobChunkManifest
+      summary: List stored chunk indexes
+      tags: [Blobs]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: blobId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Manifest
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  blobId:
+                    type: string
+                  totalChunks:
+                    type: integer
+                  totalBytes:
+                    type: integer
+                    format: int64
+                  indexes:
+                    type: array
+                    items:
+                      type: integer
+
   /api/v1/messages/receipts:
     post:
       operationId: submitDeliveryReceipt
@@ -458,6 +565,200 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /api/v1/bots:
+    get:
+      operationId: getBots
+      summary: List registered bots (public fields)
+      description: >
+        Soft-excludes bots with trust rating below 0.5 on this server.
+        Bot operations for low-trust bots return 403.
+      tags: [Bots]
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Bot catalog
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/BotCatalogDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/bots/{networkId}/version:
+    get:
+      operationId: getBotVersion
+      summary: Version last reported by one registered bot
+      tags: [Bots]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: networkId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Bot version
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BotVersionDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/bots/{networkId}/commands:
+    get:
+      operationId: getBotCommands
+      summary: Command list last reported by one registered bot
+      tags: [Bots]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: networkId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Bot commands
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BotCommandsDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/bots/claim:
+    post:
+      operationId: claimBot
+      summary: Complain about a registered bot
+      description: >
+        Claim is ingested immediately. Rating changes are applied later by the
+        hourly bot-trust antifraud hosted service (ATTENTION!!! logs on decreases/floods).
+      tags: [Bots]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClaimBotRequest'
+      responses:
+        '202':
+          description: Claim accepted
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/bot_client_interaction/wait_for_messages:
+    post:
+      operationId: waitForBotMessages
+      summary: Long-poll encrypted messages from bots to this client
+      description: >
+        Messages are not deleted on poll; the client must POST /bot_client_interaction/receipts.
+        Empty list means the long-poll timed out with nothing queued.
+      tags: [BotClient]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BotWaitForMessagesRequest'
+      responses:
+        '200':
+          description: Queued bot → client messages (may be empty)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BotWaitForMessagesResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/bot_client_interaction/send_message:
+    post:
+      operationId: sendMessageToBot
+      summary: Deliver one encrypted client → bot message
+      tags: [BotClient]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BotSendMessageRequest'
+      responses:
+        '200':
+          description: Acknowledgement (errorCode Success, InternalError, or WrongInput)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BotSendMessageResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/bot_client_interaction/receipts:
+    post:
+      operationId: submitBotMessageReceipt
+      summary: Confirm receipt of a bot → client message (server drops the message and its ciphertext chunks)
+      tags: [BotClient]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BotMessageReceiptRequest'
+      responses:
+        '202':
+          description: Accepted; message and chunks removed. A repeat receipt also succeeds.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/bot_server_interaction/receipts:
+    post:
+      operationId: submitBotServerReceipt
+      summary: Bot confirms a client → bot message (server drops the message and its ciphertext chunks)
+      description: Authenticated by BotKey in the body. A repeat receipt for an already removed id succeeds.
+      tags: [BotServer]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BotServerReceiptRequest'
+      responses:
+        '202':
+          description: Accepted; message and chunks removed
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
 components:
   securitySchemes:
     bearerAuth:
@@ -474,6 +775,12 @@ components:
             $ref: '#/components/schemas/ApiError'
     Unauthorized:
       description: Missing or invalid token
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    NotFound:
+      description: Resource not found
       content:
         application/json:
           schema:
@@ -735,6 +1042,182 @@ components:
         reason:
           type: string
           enum: [UNAVAILABLE, MALFUNCTIONED, WRONGCERT]
+
+    BotWaitForMessagesRequest:
+      type: object
+      required: [networkId]
+      properties:
+        networkId:
+          type: string
+          description: Client short network id; must match JWT network_id
+        timeoutSeconds:
+          type: integer
+          minimum: 1
+          maximum: 30
+          description: Optional long-poll timeout (server clamps to its max)
+
+    BotWaitForMessagesResponse:
+      type: object
+      required: [messages]
+      properties:
+        messages:
+          type: array
+          items:
+            $ref: '#/components/schemas/BotClientInboundMessageDto'
+
+    BotClientInboundMessageDto:
+      type: object
+      required: [messageId, botNetworkId, dateTime, message]
+      properties:
+        messageId:
+          type: string
+        botNetworkId:
+          type: string
+        dateTime:
+          type: string
+          format: date-time
+        message:
+          type: string
+          description: Opaque ciphertext, base64
+        correlationId:
+          type: string
+          maxLength: 32
+          nullable: true
+
+    BotSendMessageRequest:
+      type: object
+      required: [messageId, networkId, dateTime, message]
+      properties:
+        messageId:
+          type: string
+        networkId:
+          type: string
+          description: Destination bot short network id
+        dateTime:
+          type: string
+          format: date-time
+        message:
+          type: string
+          description: Opaque ciphertext, base64
+        correlationId:
+          type: string
+          maxLength: 32
+          nullable: true
+
+    ErrorCode:
+      type: string
+      enum: [Success, InternalError, WrongInput]
+      description: >
+        Success — the message was accepted.
+        InternalError — internal error.
+        WrongInput — wrong input, or the destination bot was not found.
+
+    BotSendMessageResponse:
+      type: object
+      required: [messageId, errorCode, errorMessage]
+      properties:
+        messageId:
+          type: string
+        errorCode:
+          $ref: '#/components/schemas/ErrorCode'
+        errorMessage:
+          type: string
+
+    BotMessageReceiptRequest:
+      type: object
+      required: [messageId, receivedAtUtc]
+      properties:
+        messageId:
+          type: string
+        receivedAtUtc:
+          type: string
+          format: date-time
+
+    BotServerReceiptRequest:
+      type: object
+      required: [requestId, botNetworkId, botKey, messageId]
+      properties:
+        requestId:
+          type: string
+        botNetworkId:
+          type: string
+          description: Bot short network id
+        botKey:
+          type: string
+          minLength: 64
+          maxLength: 64
+          description: Secret bot key, base64
+        messageId:
+          type: string
+
+    BotCatalogDto:
+      type: object
+      required: [networkId, botName, botReadableName, botDescription]
+      properties:
+        networkId:
+          type: string
+        botName:
+          type: string
+        botReadableName:
+          type: string
+        botDescription:
+          type: string
+        messagePublicKey:
+          type: string
+          description: RSA public key JSON for client → bot encryption
+
+    BotVersionDto:
+      type: object
+      required: [botNetworkId, version]
+      properties:
+        botNetworkId:
+          type: string
+        version:
+          type: integer
+
+    BotCommandArgumentDto:
+      type: object
+      required: [argName, argType]
+      properties:
+        argName:
+          type: string
+        argType:
+          type: string
+          enum: [dynamic, string, number, datetime]
+
+    BotCommandDto:
+      type: object
+      required: [command, description]
+      properties:
+        command:
+          type: string
+          description: Command name including leading slash
+        args:
+          type: array
+          nullable: true
+          items:
+            $ref: '#/components/schemas/BotCommandArgumentDto'
+        description:
+          type: string
+
+    BotCommandsDto:
+      type: object
+      required: [botNetworkId, commands]
+      properties:
+        botNetworkId:
+          type: string
+        commands:
+          type: array
+          items:
+            $ref: '#/components/schemas/BotCommandDto'
+
+    ClaimBotRequest:
+      type: object
+      required: [botNetworkId]
+      properties:
+        botNetworkId:
+          type: string
+          description: Target bot short network id
 
     ApiError:
       type: object

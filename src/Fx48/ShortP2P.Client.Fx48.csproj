@@ -22,12 +22,28 @@
     <Compile Include="..\ShortP2P.Client\Data\MessageDeliveryStatus.cs" />
     <Compile Include="..\ShortP2P.Client\Data\OutgoingServerMessageEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\MessengerServerEntity.cs" />
+    <Compile Include="..\ShortP2P.Client\Data\BotVersionEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\PeerBlacklistEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\PeerProfileEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\SqliteUserAuthRepository.cs" />
     <Compile Include="..\ShortP2P.Client\Services\SqlitePeerProfileStore.cs" />
     <Compile Include="..\ShortP2P.Client\Services\AuthLocalPeerProfileSource.cs" />
     <Compile Include="..\ShortP2P.Client\ChatMedia\ChatWireCodec.cs" />
+    <Compile Include="..\ShortP2P.Client\ChatMedia\ChatWireMessage.cs" />
+    <Compile Include="..\ShortP2P.Client\ChatMedia\ChatWireText.cs" />
+    <Compile Include="..\ShortP2P.Client\ChatMedia\ChatWireImage.cs" />
+    <Compile Include="..\ShortP2P.Client\ChatMedia\ChatWireFile.cs" />
+    <Compile Include="..\ShortP2P.Client\ChatMedia\ChatWireTransferOffer.cs" />
+    <Compile Include="..\ShortP2P.Client\ChatMedia\ChatWireTransferControl.cs" />
+    <Compile Include="..\ShortP2P.Client\ChatMedia\ChatWireUserInfo.cs" />
+    <Compile Include="..\ShortP2P.Client\ChatMedia\ChatWireVocabOffer.cs" />
+    <Compile Include="..\ShortP2P.Client\ChatMedia\ChatWireVocabAccept.cs" />
+    <Compile Include="..\ShortP2P.Client\ChatMedia\ChatWireCompressedText.cs" />
+    <Compile Include="..\ShortP2P.Client\ChatMedia\ChatWireSessionProbe.cs" />
+    <Compile Include="..\ShortP2P.Client\ChatMedia\ChatWireMlKemCapability.cs" />
+
+    <Compile Include="..\ShortP2P.Client\ChatMedia\BotBlobChunker.cs" />
+    <Compile Include="..\ShortP2P.Client\ChatMedia\BotChunkRetry.cs" />
     <Compile Include="..\ShortP2P.Client\ChatMedia\ChatMediaOptions.cs" />
     <Compile Include="..\ShortP2P.Client\ChatMedia\DocumentAttachHelper.cs" />
     <Compile Include="..\ShortP2P.Client\ChatMedia\ImageAttachHelper.cs" />
@@ -52,11 +68,23 @@
     <Compile Include="..\ShortP2P.Client\Routing\LocalEndpointHelper.cs" />
     <Compile Include="..\ShortP2P.Client\Routing\ChatInviteCodec.cs" />
     <Compile Include="..\ShortP2P.Client\Services\ChatRepository.cs" />
+    <Compile Include="..\ShortP2P.Client\Services\ChatMessageAppendedEventArgs.cs" />
+    <Compile Include="..\ShortP2P.Client\Services\ChatCreatedEventArgs.cs" />
+    <Compile Include="..\ShortP2P.Client\Services\PeerPublicKeyChangedEventArgs.cs" />
+    <Compile Include="..\ShortP2P.Client\Services\PeerKeyChangeProposedEventArgs.cs" />
+    <Compile Include="..\ShortP2P.Client\Services\PendingPeerKeyChange.cs" />
+    <Compile Include="..\ShortP2P.Client\Services\IdentityMigrationApplier.cs" />
+    <Compile Include="..\ShortP2P.Client\Services\ChatDeliveryPath.cs" />
     <Compile Include="..\ShortP2P.Client\Services\PeerBlacklist.cs" />
     <Compile Include="..\ShortP2P.Client\Services\ChatSessionCache.cs" />
+    <Compile Include="..\ShortP2P.Client\Services\PeerMlKemAdvertisePolicy.cs" />
     <Compile Include="..\ShortP2P.Client\Services\PeerKeySource.cs" />
+    <Compile Include="..\ShortP2P.Client\Services\LanChatStartContext.cs" />
     <Compile Include="..\ShortP2P.Client\Services\LanChatStartFromDiscovery.cs" />
+    <Compile Include="..\ShortP2P.Client\Services\LanChatStartKind.cs" />
+    <Compile Include="..\ShortP2P.Client\Services\LanChatStartResult.cs" />
     <Compile Include="..\ShortP2P.Client\Services\MessengerServers\*.cs" />
+    <Compile Include="..\ShortP2P.Client\ProfileBackup\*.cs" />
     <Compile Include="..\ShortP2P.Discovery\PeerIdentity.cs" />
     <Compile Include="..\ShortP2P.Discovery\UdpPeerDiscoveryOptions.cs" />
     <Compile Include="..\ShortP2P.Discovery\IBluetoothPresencePingTargetsProvider.cs" />
@@ -78,6 +106,7 @@
     <Compile Include="Compat\ChannelReaderFx.cs" />
     <Compile Include="Stubs\ChatP2PSession.cs" />
     <Compile Include="Compat\AesGcm.cs" />
+    <Compile Include="Compat\ChaCha20Poly1305.cs" />
     <Compile Include="Compat\CryptographicOperations.cs" />
     <Compile Include="Compat\CancellationTokenSourceExtensions.cs" />
     <Compile Include="Compat\ParallelFx.cs" />
@@ -88,10 +117,14 @@
     <PackageReference Include="SQLitePCLRaw.bundle_green" Version="2.1.11" />
     <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.13" />
     <PackageReference Include="QRCoder" Version="1.6.0" />
-    <PackageReference Include="SixLabors.ImageSharp" Version="2.1.11" />
+    <!-- net472 cannot use ImageSharp 3. The unversioned ImageSharp binding calls Image.GetPixelRowSpan, which exists on ImageSharp 1.x only. -->
+    <PackageReference Include="SixLabors.ImageSharp" Version="2.1.13" />
     <PackageReference Include="ZXing.Net" Version="0.16.11" />
-    <PackageReference Include="ZXing.Net.Bindings.ImageSharp" Version="0.16.16" />
-    <PackageReference Include="BouncyCastle.Cryptography" Version="2.5.1" />
+    <PackageReference Include="ZXing.Net.Bindings.ImageSharp.V2" Version="0.16.20" />
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
+    <!-- System.Formats.Cbor 10 requires Bcl.HashCode >= 6.0.0 (Fx48 props pin 1.1.1) -->
+    <PackageReference Update="Microsoft.Bcl.HashCode" Version="6.0.0" />
+    <PackageReference Include="System.Formats.Cbor" Version="10.0.0" />
     <PackageReference Include="System.Threading.Channels" Version="8.0.0" />
     <Reference Include="System.ComponentModel.DataAnnotations" />
   </ItemGroup>

@@ -15,6 +15,9 @@ public interface IMessengerServerApi
     /// <summary>POST <see cref="ApiRoutes.Login"/> — authorize by networkId, password and deviceId.</summary>
     Task<LoginResponse> LoginAsync(LoginRequest request, CancellationToken cancellationToken = default);
 
+    /// <summary>POST <see cref="ApiRoutes.ChangeVisibility"/> — set search visibility for the authenticated client.</summary>
+    Task ChangeVisibilityAsync(ChangeVisibilityRequest request, CancellationToken cancellationToken = default);
+
     /// <summary>GET <see cref="ApiRoutes.ServerCertificate"/> — server TLS certificate fingerprint.</summary>
     Task<ServerCertificateResponse> GetServerCertificateAsync(CancellationToken cancellationToken = default);
 
@@ -47,7 +50,28 @@ public interface IMessengerServerApi
     /// <summary>DELETE <see cref="ApiRoutes.Blobs"/>/{blobId} — remove blob after successful receipt.</summary>
     Task DeleteBlobAsync(string blobId, CancellationToken cancellationToken = default);
 
-    /// <summary>POST <see cref="ApiRoutes.MessageReceipts"/> — submit a delivery receipt (deletes this device's inbox copy).</summary>
+    /// <summary>
+    /// PUT <see cref="ApiRoutes.Blobs"/>/{blobId}/chunks/{index} — store one ciphertext chunk of a bot attachment.
+    /// </summary>
+    Task PutBlobChunkAsync(
+        string blobId,
+        int chunkIndex,
+        string targetNetworkId,
+        int totalChunks,
+        long totalBytes,
+        ReadOnlyMemory<byte> ciphertext,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>GET <see cref="ApiRoutes.Blobs"/>/{blobId}/chunks — indexes already stored.</summary>
+    Task<BlobChunkManifestDto> GetBlobChunkManifestAsync(string blobId, CancellationToken cancellationToken = default);
+
+    /// <summary>GET <see cref="ApiRoutes.Blobs"/>/{blobId}/chunks/{index} — one ciphertext chunk.</summary>
+    Task<byte[]> GetBlobChunkAsync(string blobId, int chunkIndex, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// POST <see cref="ApiRoutes.MessageReceipts"/> — submit a delivery receipt (deletes this device's inbox copy).
+    /// Set <see cref="Dtos.DeliveryReceiptRequest.NotifySender"/> to false to discard without a sender ticket.
+    /// </summary>
     Task SubmitDeliveryReceiptAsync(DeliveryReceiptRequest request, CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -64,6 +88,15 @@ public interface IMessengerServerApi
 
     /// <summary>GET <see cref="ApiRoutes.Clients"/> — registered clients with online/offline status.</summary>
     Task<IReadOnlyList<ClientPresenceDto>> GetClientsAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>GET <see cref="ApiRoutes.Bots"/> — registered bots (public fields only).</summary>
+    Task<IReadOnlyList<BotCatalogDto>> GetBotsAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>GET /bots/{botNetworkId}/version — bot network id and version (JWT).</summary>
+    Task<BotVersionDto> GetBotVersionAsync(string botNetworkId, CancellationToken cancellationToken = default);
+
+    /// <summary>GET /bots/{botNetworkId}/commands — bot network id and command list (JWT).</summary>
+    Task<BotCommandsDto> GetBotCommandsAsync(string botNetworkId, CancellationToken cancellationToken = default);
 
     /// <summary>GET <see cref="ApiRoutes.ServerTechPower"/> — host TotalPower (anonymous).</summary>
     Task<ServerPowerResponse> GetPowerAsync(CancellationToken cancellationToken = default);
@@ -96,4 +129,31 @@ public interface IMessengerServerApi
         int serverPort,
         ServerClaimReason reason,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// POST <see cref="ApiRoutes.BotClientWaitForMessages"/> — long-poll encrypted bot → client messages.
+    /// </summary>
+    Task<BotWaitForMessagesResponse> WaitForBotMessagesAsync(
+        BotWaitForMessagesRequest request,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// POST <see cref="ApiRoutes.BotClientSendMessage"/> — deliver one encrypted client → bot message.
+    /// </summary>
+    Task<BotSendMessageResponse> SendMessageToBotAsync(
+        BotSendMessageRequest request,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// POST <see cref="ApiRoutes.BotClientReceipts"/> — confirm receipt; server drops the bot → client copy.
+    /// </summary>
+    Task SubmitBotMessageReceiptAsync(
+        BotMessageReceiptRequest request,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// POST <see cref="ApiRoutes.BotClaim"/> — complain about a registered bot (JWT).
+    /// Rating changes are applied by the hourly antifraud service.
+    /// </summary>
+    Task ClaimBotAsync(ClaimBotRequest request, CancellationToken cancellationToken = default);
 }

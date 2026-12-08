@@ -1,3 +1,4 @@
+using ShortP2P.MessengerServer.Contracts;
 using ShortP2P.MessengerServer.Domain;
 using ShortP2P.MessengerServer.UseCases.Abstractions;
 
@@ -5,23 +6,18 @@ namespace ShortP2P.MessengerServer.UseCases.Blobs;
 
 public sealed class PutBlobUseCase(IBlobRepository blobs, IClock clock)
 {
-    public const int MaxCiphertextBytes = 12 * 1024 * 1024;
+    /// <summary>Same ceiling as <see cref="BlobLimits.MaxCiphertextBytes"/>.</summary>
+    public const int MaxCiphertextBytes = BlobLimits.MaxCiphertextBytes;
 
     public async Task ExecuteAsync(PutBlobCommand command, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(command);
 
-        var blobId = command.BlobId?.Trim() ?? "";
-        var src = command.SrcNetworkId?.Trim() ?? "";
-        var tgt = command.TgtNetworkId?.Trim() ?? "";
+        var blobId = command.BlobId.Trim();
+        var src = command.SrcNetworkId.Trim();
+        var tgt = command.TgtNetworkId.Trim();
         var ciphertext = command.Ciphertext ?? [];
 
-        if (blobId.Length is 0 or > 128)
-            throw UseCaseException.Validation("blobId is required (max 128 characters).");
-        if (src.Length == 0)
-            throw UseCaseException.Validation("srcNetworkId is required.");
-        if (tgt.Length == 0)
-            throw UseCaseException.Validation("tgtNetworkId is required.");
         if (ciphertext.Length == 0)
             throw UseCaseException.Validation("Ciphertext is required.");
         if (ciphertext.Length > MaxCiphertextBytes)

@@ -9,12 +9,14 @@ using Microsoft.Extensions.Logging.Abstractions;
 using ShortP2P.Auth;
 using ShortP2P.Auth.Data;
 using ShortP2P.Client.ChatMedia;
+using ShortP2P.Client.ChatMedia.Vocabulary;
 using ShortP2P.Client.Data;
 using ShortP2P.Client.Routing;
 using ShortP2P.Client.Transceivers;
 using ShortP2P.Client.Transport;
 using ShortP2P.Crypto;
 using ShortP2P.Discovery;
+using ShortP2P.Discovery.Profile;
 using ShortP2P.Discovery.Transceivers;
 using ShortP2P.Messenger;
 using ShortP2P.Client.Services.MessengerServers;
@@ -24,12 +26,12 @@ using ShortP2P.Transport.Abstractions;
 namespace ShortP2P.Client.Services;
 
 /// <summary>
-///     Чат: UDP/Bluetooth, RSA-handshake (0x01) только у пира с меньшим network id (сравнение Guid);
+///     Чат: UDP/Bluetooth, identity handshake (0x01) только у пира с меньшим network id (сравнение Guid);
 ///     второй шлёт запрос 0x04+16 байт id и ждёт handshake. Шифрокадры 0x02.
 ///     Leader и follower обмениваются сообщениями; BLE ConnectGatt — только у узла с большим MAC
 ///     (ответы — через GATT notify на уже открытой сессии, см. Bluetooth-транспорт).
 /// </summary>
-public sealed class ChatP2PSession : IAsyncDisposable
+public sealed partial class ChatP2PSession : IAsyncDisposable
 {
     private const byte FrameHandshake = 0x01;
     private const byte FrameCipher = 0x02;
@@ -38,7 +40,17 @@ public sealed class ChatP2PSession : IAsyncDisposable
     private const byte FrameSessionSetupRequest = 0x04;
 
     public const int MaxMessageChars = 32768;
+
+    /// <summary>SHO-29 / TRL-33: Meshtastic airtime cap for outbound plain text.</summary>
+    public const int MaxMeshtasticMessageChars = 250;
+
+    /// <summary>SHO-10: how many newest unsent outgoing rows to retry after UDP falls back.</summary>
+    public const int UdpFallbackLatestUnsentCount = 20;
     private static readonly TimeSpan DecryptRecoveryCooldown = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan InviteResyncCooldown = TimeSpan.FromSeconds(3);
+    /// <summary>Successful encrypted TX ACK / inbound decrypt keeps AES across missed crypto probes.</summary>
+    private static readonly TimeSpan EncryptedPathProofFreshness = TimeSpan.FromSeconds(120);
+    private readonly HashSet<int> _manualOutboundRetryIds = new();
     private readonly SemaphoreSlim _cryptoProbeLoopLock = new(1, 1);
     private readonly P2pCryptoSessionCache _cryptoSessionCache;
     private readonly SemaphoreSlim _flushPendingSem = new(1, 1);
@@ -64,25 +76,55 @@ public sealed class ChatP2PSession : IAsyncDisposable
     private readonly UserEntity _user;
     private TaskCompletionSource<bool>? _cryptoProbeOkAwaiter;
     private volatile bool _cryptoProbeRoundTripOk;
+    private volatile bool _userInfoSharedAfterEstablish;
+    private string? _outstandingTestSendHash;
     private CancellationTokenSource? _cts;
     private int _decryptRecoveryGate;
+    private int _inviteResyncGate;
+    private DateTimeOffset _lastInviteResyncUtc = DateTimeOffset.MinValue;
     private TaskCompletionSource<bool>? _followerHandshakeTcs;
 
-    /// <summary>True только у лидера (меньший NetworkId): отправлен свой RSA-handshake; зонд ACK/OK только с лидера.</summary>
+    /// <summary>True только у лидера (меньший NetworkId): отправлен свой identity handshake; test_send только с лидера.</summary>
     private bool _handshakeWeInitiated;
 
+    /// <summary>Leader: last TX 0x01 frame (1 + handshake body). Resent on duplicate 0x04 without rotating AES keys.</summary>
+    private byte[]? _lastLeaderHandshakeFrame;
+
+    /// <summary>Follower: last accepted 0x01 payload (handshake body) so identical LoRa resends don't rebuild the session.</summary>
+    private byte[]? _lastAcceptedHandshakePayload;
+
+    /// <summary>Inbound cipher held while local messenger/session is not ready (LoRa chunk trains often outrun handshake).</summary>
+    private byte[]? _pendingInboundCipher;
+    private TransportAddress? _pendingInboundCipherFrom;
+
+    private DateTimeOffset _lastLeaderHandshakeSentUtc = DateTimeOffset.MinValue;
+    private static readonly TimeSpan LeaderHandshakeResendMinInterval = TimeSpan.FromSeconds(15);
+
     private DateTimeOffset _lastDecryptRecoveryUtc = DateTimeOffset.MinValue;
+    private DateTimeOffset _lastEncryptedPathProofUtc = DateTimeOffset.MinValue;
     private MessengerService? _messenger;
     private CancellationTokenSource? _outboundCts;
 
     private TransportAddress? _peerAddress;
     private List<TransportAddress> _peerEndpoints = [];
-    private RsaPublicKey? _peerPublicKey;
+    private IdentityPublicKey? _peerPublicKey;
     private volatile bool _presenceHooked;
     private bool _startFinished;
     private bool _startInProgress;
     private bool _transceiverSubscribed;
+
+    /// <summary>SHO-10: local UDP establish/send failed; skip UDP outbound until the session is recreated.</summary>
+    private bool _udpOutboundUnavailable;
+    private string? _activeMessengerServerBaseUrl;
+
+    private int _udpFallbackApplied;
+
+    /// <summary>Manual server/mesh choice. Auto still allows the UDP-failure workaround.</summary>
+    private ChatDeliveryPath _deliveryPath = ChatDeliveryPath.Auto;
     private ChatHandshakeStatus _handshakeStatus = ChatHandshakeStatus.Idle;
+
+    /// <summary>SMT-3: negotiated vocab map for this chat session (lang → version+hash or UNCOMPRESSED).</summary>
+    private Dictionary<string, VocabAcceptEntry>? _vocabAccepted;
 
     private ChatP2PSession(
         ChatEntity chat,
@@ -112,6 +154,9 @@ public sealed class ChatP2PSession : IAsyncDisposable
 
     private ITransport? BluetoothTransport => _runtime.BluetoothTransport;
 
+    private TrafficQualityMode CurrentTrafficQuality =>
+        _routingSettings?.TrafficQuality ?? TrafficQualityMode.Normal;
+
     public ValueTask DisposeAsync()
     {
         return StopAsync();
@@ -134,13 +179,9 @@ public sealed class ChatP2PSession : IAsyncDisposable
             localNetworkScanner, chatMediaOptions, cryptoSessionCache, logger);
     }
 
-    /// <summary>Меньший NetworkId — единственный, кто высылает RSA-handshake; больший — только 0x04-запрос.</summary>
-    private bool IsCryptoSessionLeader()
-    {
-        var ours = CompressedNetworkId.FromShortString(_user.NetworkIdShort.Trim());
-        var peer = CompressedNetworkId.FromShortString(_chat.PeerNetworkIdShort.Trim());
-        return ours.CompareTo(peer) < 0;
-    }
+    /// <summary>Меньший NetworkId — единственный, кто высылает identity handshake / test_send; больший — только 0x04 и test_response.</summary>
+    private bool IsCryptoSessionLeader() =>
+        CryptoSessionLeadership.IsLeader(_user.NetworkIdShort, _chat.PeerNetworkIdShort);
 
     private string SessionRoleLabel() => IsCryptoSessionLeader() ? "leader" : "follower";
 
@@ -179,6 +220,26 @@ public sealed class ChatP2PSession : IAsyncDisposable
 
         return false;
     }
+
+    /// <summary>
+    ///     SHO-10: BLE fallback only when the transport is enabled, the adapter is up, and the peer has a MAC.
+    /// </summary>
+    public static bool ShouldTryBleFallback(bool bleEnabled, bool bleTransportAvailable, bool peerHasBleAddress) =>
+        bleEnabled && bleTransportAvailable && peerHasBleAddress;
+
+    public static string DeliveryPathLabel(ChatDeliveryPath path) => path switch
+    {
+        ChatDeliveryPath.Server => "Путь: сервер",
+        ChatDeliveryPath.Mesh => "Путь: mesh",
+        _ => "Путь: авто"
+    };
+
+    /// <summary>From auto or mesh the next manual choice is server; from server it is mesh.</summary>
+    public static ChatDeliveryPath NextManualDeliveryPath(ChatDeliveryPath current) =>
+        current == ChatDeliveryPath.Server ? ChatDeliveryPath.Mesh : ChatDeliveryPath.Server;
+
+    public static bool AllowsAutomaticServerFallback(ChatDeliveryPath path) =>
+        path == ChatDeliveryPath.Auto;
 
     /// <summary>Больший MAC — BLE leader (инициирует ConnectGatt); меньший — BLE follower (ждёт входящее).</summary>
     private bool IsBleConnectionLeader()
@@ -259,6 +320,8 @@ public sealed class ChatP2PSession : IAsyncDisposable
 
     private void ClearCryptoSession()
     {
+        _lastLeaderHandshakeFrame = null;
+        _lastAcceptedHandshakePayload = null;
         if (_cryptoSessionCache.TryRemove(_chat.Id, out _))
             _logger.LogInformation("Chat {ChatId}: crypto session cleared from cache (role={Role})", _chat.Id,
                 SessionRoleLabel());
@@ -347,6 +410,39 @@ public sealed class ChatP2PSession : IAsyncDisposable
     /// </summary>
     public void NotifyMessagesChangedFromExternal() => RaiseMessagesChanged();
 
+    /// <summary>
+    /// Peer asked for a messenger-server cipher re-key: return outstanding Sent rows to Pending and flush.
+    /// </summary>
+    public Task OnServerCipherRekeyAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return OnServerCipherRekeyCoreAsync();
+    }
+
+    private async Task OnServerCipherRekeyCoreAsync()
+    {
+        var ids = await _repo.RequeueSentOutgoingAsPendingAsync(_chat.Id).ConfigureAwait(false);
+        if (ids.Count == 0)
+            return;
+
+        _logger.LogInformation(
+            "Chat {ChatId}: server cipher re-key — requeued {Count} Sent message(s) as Pending",
+            _chat.Id, ids.Count);
+
+        lock (_pendingSync)
+        {
+            foreach (var id in ids)
+            {
+                if (!_pendingOutgoing.Contains(id))
+                    _pendingOutgoing.Add(id);
+            }
+        }
+
+        RaiseMessagesChanged();
+        HookPresenceForPendingFlush();
+        StartFlushPendingInBackground();
+    }
+
     /// <summary>Текущий статус handshake для шапки чата.</summary>
     public ChatHandshakeStatus HandshakeStatus => _handshakeStatus;
 
@@ -372,17 +468,24 @@ public sealed class ChatP2PSession : IAsyncDisposable
             return;
         _handshakeStatus = status;
         RaiseHandshakeStatusChanged();
+        if (status == ChatHandshakeStatus.Established)
+        {
+            LogSessionEncryptionType("session established after key agreement");
+            OnHandshakeEstablishedMaybeAdvertiseMlKem();
+        }
     }
 
     private void RefreshHandshakeStatus()
     {
-        if (_cryptoProbeRoundTripOk || (TryGetCryptoSession(out _) && _messenger != null))
+        // UI "сессия установлена" only after a matching test_response confirms the crypto path.
+        if (_cryptoProbeRoundTripOk)
         {
             SetHandshakeStatus(ChatHandshakeStatus.Established);
             return;
         }
 
-        if (_startInProgress || _startFinished || _handshakeWeInitiated)
+        if (_startInProgress || _startFinished || _handshakeWeInitiated ||
+            TryGetCryptoSession(out _) || _messenger != null)
         {
             SetHandshakeStatus(ChatHandshakeStatus.InProgress);
             return;
@@ -404,7 +507,7 @@ public sealed class ChatP2PSession : IAsyncDisposable
         {
             _peerPublicKey = string.IsNullOrWhiteSpace(_chat.PeerRsaPublicJson)
                 ? null
-                : RsaKeySerializer.DeserializePublic(_chat.PeerRsaPublicJson);
+                : IdentityKeySerializer.DeserializePublic(_chat.PeerRsaPublicJson);
         }
         catch (Exception ex)
         {
@@ -467,7 +570,11 @@ public sealed class ChatP2PSession : IAsyncDisposable
         _chat.PeerKeySourceKind = row.PeerKeySourceKind;
         _chat.PeerKeySourceDetail = row.PeerKeySourceDetail;
         _chat.RelayRouteBlob = row.RelayRouteBlob;
+        _chat.DeliveryPath = row.DeliveryPath;
+        _chat.IsBot = row.IsBot;
+        _chat.BotCatalogChecked = row.BotCatalogChecked;
         _chat.UpdatedUtcTicks = row.UpdatedUtcTicks;
+        AdoptStoredDeliveryPath();
         _logger.LogInformation(
             "Chat {ChatId}: chat row applied (peer={PeerNetworkId}, host={PeerHost}, port={PeerPort})",
             _chat.Id, _chat.PeerNetworkIdShort, _chat.PeerHost, _chat.PeerPort);
@@ -484,6 +591,12 @@ public sealed class ChatP2PSession : IAsyncDisposable
     {
         if (!IsTransportEnabled(from.Kind))
             return false;
+
+        // Host transports (LoRa/Meshtastic): MeshId ≠ NetworkId. Never accept solely because a
+        // stale MeshId remains in _peerEndpoints after the radio node moved to another subscriber.
+        if (from.Kind is not (TransportKind.Udp or TransportKind.Bluetooth or TransportKind.MessengerServer))
+            return IsHostTransportAddressForThisPeer(from);
+
         if (_peerEndpoints.Any(x => x.Kind == from.Kind && x.Data.AsSpan().SequenceEqual(from.Data)))
             return true;
         try
@@ -513,6 +626,53 @@ public sealed class ChatP2PSession : IAsyncDisposable
         return false;
     }
 
+    /// <summary>
+    ///     True when the host transport maps <paramref name="from"/> to this chat's peer NetworkId
+    ///     (live MeshDirectory ownership). MeshId and NetworkId are different layers.
+    /// </summary>
+    private bool IsHostTransportAddressForThisPeer(TransportAddress from)
+    {
+        MergeAdditionalTransportPeerAddresses();
+
+        var peerShort = _chat.PeerNetworkIdShort?.Trim();
+        var provider = _runtime.AdditionalTransports;
+        if (provider == null || string.IsNullOrWhiteSpace(peerShort))
+            return false;
+
+        try
+        {
+            if (provider.TryResolvePeerNetworkId(from, out var ownerShort))
+            {
+                if (ChatRepository.PeerNetworkIdsEqual(ownerShort, peerShort))
+                    return true;
+                // MeshId confirmed elsewhere — never accept for this chat.
+                return false;
+            }
+
+            // Fallback: destinations currently advertised for this peer NetworkId only.
+            foreach (var ep in provider.GetPeerAddresses(peerShort))
+            {
+                if (ep.Kind == from.Kind && ep.Data.AsSpan().SequenceEqual(from.Data))
+                    return true;
+            }
+
+            // Sticky chat-row / in-memory endpoints: presence may be skipped under duty cycle,
+            // but we already TX'd 0x04 / invites to this MeshId for this peer.
+            if (_peerEndpoints.Any(ep =>
+                    ep.Kind == from.Kind && ep.Data.AsSpan().SequenceEqual(from.Data)))
+            {
+                TryRememberAdditionalPeer(from);
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Chat {ChatId}: host-transport peer address check failed", _chat.Id);
+        }
+
+        return false;
+    }
+
     public async ValueTask StartAsync(CancellationToken cancellationToken = default)
     {
         if (_startFinished)
@@ -525,6 +685,10 @@ public sealed class ChatP2PSession : IAsyncDisposable
                 return;
 
             RebuildRouteFromChat();
+            AdoptStoredDeliveryPath();
+            // Pull LoRa/mesh addresses early so leader 0x01 and follower 0x04 can leave on radio
+            // even when UDP still looks locally "up".
+            MergeAdditionalTransportPeerAddresses();
             LogSessionRoleContext("P2P session starting");
             _startInProgress = true;
             RefreshHandshakeStatus();
@@ -532,27 +696,87 @@ public sealed class ChatP2PSession : IAsyncDisposable
             _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             ResetOutboundCts();
 
+            if (_chat.IsBot)
+            {
+                // Bots use BotClientInteraction only — no ChatRequest, UDP invite, or mesh crypto.
+                _deliveryPath = ChatDeliveryPath.Server;
+                _udpFallbackApplied = 1;
+                _udpOutboundUnavailable = true;
+                if (PeerKeySource.IsServer(_chat.PeerKeySourceKind))
+                    _activeMessengerServerBaseUrl = _chat.PeerKeySourceDetail;
+                RaiseActiveChannelChanged();
+                _startInProgress = false;
+                _startFinished = true;
+                RefreshHandshakeStatus();
+                LogSessionRoleContext("Bot session ready (server-only)");
+                return;
+            }
+
             SubscribeToTransceivers();
 
-            try
+            // Only the crypto leader publishes invites / ChatRequests and drives test_send.
+            // Follower waits for invite/handshake and replies with test_response.
+            var isLeader = IsCryptoSessionLeader();
+
+            if (isLeader)
             {
-                var servers = _runtime.MessengerServers;
-                if (servers != null)
-                    await servers.PublishChatRequestAsync(_chat.PeerNetworkIdShort, cancellationToken)
-                        .ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Chat {ChatId}: server ChatRequest publish failed during session start", _chat.Id);
+                try
+                {
+                    var servers = _runtime.MessengerServers;
+                    if (servers != null)
+                    {
+                        await servers.PublishChatRequestAsync(_chat.PeerNetworkIdShort, cancellationToken)
+                            .ConfigureAwait(false);
+                        if (_deliveryPath != ChatDeliveryPath.Mesh)
+                            await TryServerFallbackAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Chat {ChatId}: server ChatRequest publish failed during session start",
+                        _chat.Id);
+                }
             }
 
-            try
+            var udpUnavailable = false;
+            if (isLeader)
             {
-                await SendChatInviteWithRetryAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    if (_deliveryPath != ChatDeliveryPath.Server)
+                        await SendChatInviteWithRetryAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Chat {ChatId}: invite send failed during session start", _chat.Id);
+                    if (IsUdpUnavailableError(ex))
+                        _udpOutboundUnavailable = true;
+                }
             }
-            catch (Exception ex)
+
+            udpUnavailable = IsUdpConnectionUnavailable();
+            if (_deliveryPath == ChatDeliveryPath.Server)
             {
-                _logger.LogWarning(ex, "Chat {ChatId}: invite send failed during session start", _chat.Id);
+                _udpFallbackApplied = 1;
+                _udpOutboundUnavailable = true;
+                udpUnavailable = true;
+                if (isLeader)
+                    await TryServerFallbackAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else if (_deliveryPath == ChatDeliveryPath.Mesh)
+            {
+                _udpFallbackApplied = 1;
+                // Prefer LoRa/mesh endpoints so 0x04/0x01 leave on radio when UDP is down.
+                MergeAdditionalTransportPeerAddresses();
+                PreferAdditionalTransportEndpoint();
+            }
+            else if (udpUnavailable)
+            {
+                _logger.LogWarning(
+                    "Chat {ChatId}: error while establishing connection by UDP; trying BLE, host transports (LoRa), and messenger server",
+                    _chat.Id);
+                await TryApplyUdpUnavailableWorkaroundAsync(cancellationToken, flushUnsent: false)
+                    .ConfigureAwait(false);
             }
 
             try
@@ -562,15 +786,39 @@ public sealed class ChatP2PSession : IAsyncDisposable
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "Chat {ChatId}: session setup failed during session start", _chat.Id);
+                if (IsUdpUnavailableError(ex))
+                    _udpOutboundUnavailable = true;
             }
 
-            _ = TryConfirmCryptoSessionAsync(cancellationToken);
+            if (_deliveryPath == ChatDeliveryPath.Auto && !udpUnavailable && IsUdpConnectionUnavailable())
+            {
+                _logger.LogWarning(
+                    "Chat {ChatId}: error while establishing connection by UDP; trying BLE, host transports (LoRa), and messenger server",
+                    _chat.Id);
+                await TryApplyUdpUnavailableWorkaroundAsync(cancellationToken, flushUnsent: false)
+                    .ConfigureAwait(false);
+                udpUnavailable = true;
+            }
+
+            if (isLeader)
+                _ = TryConfirmCryptoSessionAsync(cancellationToken);
+            else
+            {
+                // LoRa is lossy and the leader may come up later — nudge a few times, then stop.
+                _ = NudgeLeaderSessionSetupAsync(_cts?.Token ?? cancellationToken);
+            }
 
             HookPresenceForPendingFlush();
             _startFinished = true;
             _startInProgress = false;
             RefreshHandshakeStatus();
+            if (udpUnavailable)
+                await EnqueueLatestUnsentMessagesAsync(cancellationToken).ConfigureAwait(false);
             LogSessionRoleContext("P2P session start completed");
+            // Follower + messenger-server paths often never reach HandshakeStatus.Established
+            // (crypto probe is leader/UDP). Always record the encryption type at start completion.
+            LogSessionEncryptionType("session start completed");
+            OnHandshakeEstablishedMaybeAdvertiseMlKem();
         }
         finally
         {
@@ -583,14 +831,84 @@ public sealed class ChatP2PSession : IAsyncDisposable
     /// <summary>Inbox с messenger-сервера принимается только после handshake.</summary>
     public bool IsReadyForServerReceive => _startFinished;
 
+    /// <summary>False while the user has forced mesh: server inbox for this chat is ignored.</summary>
+    public bool AcceptsServerTransport => _deliveryPath != ChatDeliveryPath.Mesh;
+
+    public ChatDeliveryPath DeliveryPath => _deliveryPath;
+
+    /// <summary>
+    ///     True when outbound chat traffic is on Meshtastic/LoRa (primary peer endpoint Kind=5),
+    ///     or Mesh delivery path has a ready Meshtastic endpoint preferred for radio.
+    /// </summary>
+    public bool IsMeshtasticPathActive
+    {
+        get
+        {
+            MergeAdditionalTransportPeerAddresses();
+            lock (_sync)
+            {
+                if (_peerAddress != null && _peerAddress.Kind == TransportKind.Meshtastic)
+                    return true;
+                if (_deliveryPath != ChatDeliveryPath.Mesh)
+                    return false;
+                foreach (var ep in _peerEndpoints)
+                {
+                    if (ep.Kind == TransportKind.Meshtastic && IsOutboundTransportReady(ep.Kind))
+                        return true;
+                }
+
+                return false;
+            }
+        }
+    }
+
+    /// <summary>
+    ///     True when send/receive for this chat is pinned to a messenger server (manual Server path,
+    ///     Auto server-first pin after hosting-server discovery, or bot chats).
+    /// </summary>
+    public bool IsCommunicatingViaMessengerServer
+    {
+        get
+        {
+            if (_deliveryPath == ChatDeliveryPath.Mesh)
+                return false;
+            if (_deliveryPath == ChatDeliveryPath.Server || _chat.IsBot)
+                return true;
+            if (!string.IsNullOrWhiteSpace(_activeMessengerServerBaseUrl))
+                return true;
+            return _runtime.MessengerServers?.TryGetPreferredServerBaseUrl(_chat.PeerNetworkIdShort, out _) == true;
+        }
+    }
+
+    /// <summary>Base URL of the active messenger-server pin, when known.</summary>
+    public string? ActiveMessengerServerBaseUrl
+    {
+        get
+        {
+            if (!string.IsNullOrWhiteSpace(_activeMessengerServerBaseUrl))
+                return _activeMessengerServerBaseUrl;
+            if (_runtime.MessengerServers != null &&
+                _runtime.MessengerServers.TryGetPreferredServerBaseUrl(_chat.PeerNetworkIdShort, out var preferred) &&
+                !string.IsNullOrWhiteSpace(preferred))
+                return preferred;
+            if (PeerKeySource.IsServer(_chat.PeerKeySourceKind))
+                return string.IsNullOrWhiteSpace(_chat.PeerKeySourceDetail) ? null : _chat.PeerKeySourceDetail;
+            return null;
+        }
+    }
+
+    public event EventHandler? DeliveryPathChanged;
+
+    /// <summary>Raised when the effective transport channel for the safety UI may have changed.</summary>
+    public event EventHandler? ActiveChannelChanged;
+
     private void SubscribeToTransceivers()
     {
         if (_transceiverSubscribed)
             return;
         var handshake = _runtime.Handshake;
         var message = _runtime.Message;
-        var invite = _runtime.Invite;
-        if (handshake == null && message == null && invite == null)
+        if (handshake == null && message == null)
             return;
 
         if (handshake != null)
@@ -599,8 +917,8 @@ public sealed class ChatP2PSession : IAsyncDisposable
         if (message != null)
             message.GotData += OnCipherReceived;
 
-        if (invite != null)
-            invite.GotData += OnInviteReceived;
+        // UDP invites are handled solely by UserP2pRuntime → HandlePeerInviteResyncAsync
+        // (subscribing here too caused a dual-handler resync storm).
 
         _transceiverSubscribed = true;
     }
@@ -616,10 +934,6 @@ public sealed class ChatP2PSession : IAsyncDisposable
         var message = _runtime.Message;
         if (message != null)
             message.GotData -= OnCipherReceived;
-
-        var invite = _runtime.Invite;
-        if (invite != null)
-            invite.GotData -= OnInviteReceived;
 
         _transceiverSubscribed = false;
     }
@@ -649,7 +963,7 @@ public sealed class ChatP2PSession : IAsyncDisposable
             {
                 case HandshakeKind.Handshake:
                     _logger.LogInformation(
-                        "Chat {ChatId}: processing RSA handshake (0x01) from {Remote}",
+                        "Chat {ChatId}: processing identity handshake (0x01) from {Remote}",
                         _chat.Id, FormatTransportAddress(msg.RemoteAddress));
                     await ProcessHandshakePacketAsync(msg.Body, msg.RemoteAddress, cancellationToken)
                         .ConfigureAwait(false);
@@ -659,6 +973,10 @@ public sealed class ChatP2PSession : IAsyncDisposable
                         "Chat {ChatId}: processing session setup request (0x04) from {Remote}",
                         _chat.Id, FormatTransportAddress(msg.RemoteAddress));
                     await ProcessSessionSetupRequestAsync(msg.Body, msg.RemoteAddress, cancellationToken)
+                        .ConfigureAwait(false);
+                    return;
+                case HandshakeKind.MlKemCapability:
+                    await ProcessMlKemCapabilityFrameAsync(msg.Body, msg.RemoteAddress, cancellationToken)
                         .ConfigureAwait(false);
                     return;
             }
@@ -676,9 +994,146 @@ public sealed class ChatP2PSession : IAsyncDisposable
     private void OnCipherReceived(object? sender, TransportReceiveMessage msg)
     {
         if (!ShouldAcceptIncomingFrom(msg.RemoteAddress))
+        {
+            _logger.LogInformation(
+                "Chat {ChatId}: ignored inbound cipher from {Remote} (endpoint not accepted)",
+                _chat.Id, FormatTransportAddress(msg.RemoteAddress));
             return;
-        var messenger = _messenger;
-        messenger?.TryAcceptCipher(msg);
+        }
+
+        _logger.LogInformation(
+            "Chat {ChatId}: RX cipher {Bytes} bytes from {Remote}",
+            _chat.Id, msg.Payload.Length, FormatTransportAddress(msg.RemoteAddress));
+        TryRememberAdditionalPeer(msg.RemoteAddress);
+        MessengerService? messenger;
+        lock (_sync)
+        {
+            messenger = _messenger;
+            if (messenger == null || !TryGetCryptoSession(out _))
+            {
+                _pendingInboundCipher = msg.Payload.ToArray();
+                _pendingInboundCipherFrom = msg.RemoteAddress;
+                _logger.LogWarning(
+                    "Chat {ChatId}: buffered inbound cipher ({Bytes} bytes) — messenger/crypto session not ready; nudging handshake",
+                    _chat.Id, msg.Payload.Length);
+                messenger = null;
+            }
+        }
+
+        if (messenger == null)
+        {
+            NudgeCryptoAfterInboundWithoutSession();
+            return;
+        }
+
+        messenger.TryAcceptCipher(msg);
+        TryFlushPendingInboundCipher();
+    }
+
+    /// <summary>
+    ///     Cipher arrived before local AES keys: buffer it, follower re-asks 0x04, leader re-drives 0x01.
+    ///     Common on LoRa when handshake chunks timed out but a later cipher chunk train completed.
+    /// </summary>
+    private void NudgeCryptoAfterInboundWithoutSession()
+    {
+        MergeAdditionalTransportPeerAddresses();
+        PreferAdditionalTransportEndpoint();
+        var token = _cts?.Token ?? CancellationToken.None;
+        if (IsCryptoSessionLeader())
+            _ = EnsureLeaderAfterInboundCipherAsync(token);
+        else
+            _ = SendSessionSetupRequestQuietAsync(token);
+    }
+
+    private async Task EnsureLeaderAfterInboundCipherAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            // After probe ResetCryptoState, TryConfirm alone is a no-op (_handshakeWeInitiated=false, messenger=null).
+            await EnsureSessionAsInitiatorAsync(cancellationToken).ConfigureAwait(false);
+            TryFlushPendingInboundCipher();
+            await TryConfirmCryptoSessionAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // shutting down
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Chat {ChatId}: leader session nudge after inbound cipher failed", _chat.Id);
+        }
+    }
+
+    private void TryFlushPendingInboundCipher()
+    {
+        byte[]? pending;
+        TransportAddress? from;
+        MessengerService? messenger;
+        lock (_sync)
+        {
+            pending = _pendingInboundCipher;
+            from = _pendingInboundCipherFrom;
+            messenger = _messenger;
+            if (pending == null || from == null || messenger == null || !TryGetCryptoSession(out _))
+                return;
+            _pendingInboundCipher = null;
+            _pendingInboundCipherFrom = null;
+        }
+
+        _logger.LogInformation(
+            "Chat {ChatId}: flushing buffered inbound cipher ({Len} bytes)",
+            _chat.Id, pending.Length);
+        messenger.TryAcceptCipher(new TransportReceiveMessage(pending, from));
+    }
+
+    private async Task SendSessionSetupRequestQuietAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await SendSessionSetupRequestPacketAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // shutting down
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Chat {ChatId}: session setup nudge after inbound cipher failed", _chat.Id);
+        }
+    }
+
+    /// <summary>
+    ///     Host mesh directory (e.g. LoRa): bind peer NetworkId to the radio address after cipher attribution.
+    ///     Skips when the MeshId is already owned by a different NetworkId (module reused by another subscriber).
+    /// </summary>
+    private void TryRememberAdditionalPeer(TransportAddress from)
+    {
+        if (from.Kind is TransportKind.Udp or TransportKind.Bluetooth)
+            return;
+        var provider = _runtime.AdditionalTransports;
+        if (provider == null || !provider.IsEnabled(from.Kind))
+            return;
+        var peerShort = _chat.PeerNetworkIdShort?.Trim();
+        if (string.IsNullOrWhiteSpace(peerShort))
+            return;
+        try
+        {
+            if (provider.TryResolvePeerNetworkId(from, out var ownerShort) &&
+                !ChatRepository.PeerNetworkIdsEqual(ownerShort, peerShort))
+            {
+                _logger.LogDebug(
+                    "Chat {ChatId}: skip RememberPeer — MeshId owned by {Owner}, chat peer is {Peer}",
+                    _chat.Id, ownerShort, peerShort);
+                return;
+            }
+
+            var wire = CompressedNetworkId.FromShortString(peerShort).ToWireBytes();
+            provider.RememberPeer(wire, from);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Chat {ChatId}: additional transport RememberPeer failed", _chat.Id);
+        }
     }
 
     /// <summary>Ingest a decrypted chat wire delivered via messenger server (servers-first path).</summary>
@@ -716,10 +1171,29 @@ public sealed class ChatP2PSession : IAsyncDisposable
         var shouldNotify = false;
         if (ChatWireCodec.TryParse(payload, out var wire) && wire != null)
         {
+            // Server-inbox control frames (ML-KEM capability, UserInfo, vocab) are identity-sealed,
+            // not P2P AES — do not treat them as crypto-probe proof.
+            var provesP2pAes = wire is not (ChatWireMlKemCapability or ChatWireUserInfo
+                or ChatWireVocabOffer or ChatWireVocabAccept);
+            if (provesP2pAes)
+                NoteEncryptedPathProof(cancellationToken);
             switch (wire)
             {
+                case ChatWireSessionProbe probe:
+                    if (!TryHandleSessionCryptoProbeBinary(probe, cancellationToken))
+                        _logger.LogWarning(
+                            "Chat {ChatId}: ignored malformed/unmatched binary session probe (not shown in UI)",
+                            _chat.Id);
+                    break;
                 case ChatWireText t:
-                    if (!TryHandleSessionCryptoProbeText(t.Text, cancellationToken))
+                    if (SessionCryptoProbe.LooksLikeTestMessage(t.Text))
+                    {
+                        if (!TryHandleSessionCryptoProbeText(t.Text, cancellationToken))
+                            _logger.LogWarning(
+                                "Chat {ChatId}: ignored malformed/unmatched session test frame (not shown in UI)",
+                                _chat.Id);
+                    }
+                    else
                     {
                         _ = await _repo.AddMessageAsync(_chat.Id, false, t.Text).ConfigureAwait(false);
                         shouldNotify = true;
@@ -732,18 +1206,25 @@ public sealed class ChatP2PSession : IAsyncDisposable
                     shouldNotify = true;
                     break;
                 case ChatWireFile f:
-                    try
+                    if (_chat.IsBot)
                     {
-                        _media.ValidateDocumentMime(f.MimeType);
-                        _media.ValidateDocumentSize(f.FileBytes.Length);
                         _ = await _repo.AddFileMessageAsync(_chat.Id, false, f.FileName, f.MimeType, f.FileBytes)
                             .ConfigureAwait(false);
                     }
-                    catch
+                    else
                     {
-                        _ = await _repo.AddMessageAsync(_chat.Id, false,
-                                "[Входящий файл отклонён: неподдерживаемый тип или размер.]")
-                            .ConfigureAwait(false);
+                        try
+                        {
+                            _media.ValidateDocumentMime(f.MimeType);
+                            _ = await _repo.AddFileMessageAsync(_chat.Id, false, f.FileName, f.MimeType, f.FileBytes)
+                                .ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            _ = await _repo.AddMessageAsync(_chat.Id, false,
+                                    "[Входящий файл отклонён: неподдерживаемый тип.]")
+                                .ConfigureAwait(false);
+                        }
                     }
 
                     shouldNotify = true;
@@ -755,6 +1236,43 @@ public sealed class ChatP2PSession : IAsyncDisposable
                 case ChatWireTransferControl control:
                     await HandleTransferControlAsync(control, cancellationToken).ConfigureAwait(false);
                     shouldNotify = true;
+                    break;
+                case ChatWireVocabOffer offer:
+                    await HandleVocabOfferAsync(offer, cancellationToken).ConfigureAwait(false);
+                    break;
+                case ChatWireVocabAccept accept:
+                    HandleVocabAccept(accept);
+                    break;
+                case ChatWireCompressedText compressed:
+                    if (TryDecodeCompressedText(compressed, out var decodedText))
+                    {
+                        if (SessionCryptoProbe.LooksLikeTestMessage(decodedText))
+                        {
+                            if (!TryHandleSessionCryptoProbeText(decodedText, cancellationToken))
+                                _logger.LogWarning(
+                                    "Chat {ChatId}: ignored malformed/unmatched session test frame (compressed)",
+                                    _chat.Id);
+                        }
+                        else
+                        {
+                            _ = await _repo.AddMessageAsync(_chat.Id, false, decodedText).ConfigureAwait(false);
+                            shouldNotify = true;
+                        }
+                    }
+                    else
+                    {
+                        _logger.LogWarning(
+                            "Chat {ChatId}: failed to decode compressed text ({Lang} v{Ver})",
+                            _chat.Id, compressed.Language, compressed.DictVersion);
+                    }
+
+                    break;
+                case ChatWireUserInfo userInfo:
+                    await ApplyIncomingUserInfoAsync(userInfo, cancellationToken).ConfigureAwait(false);
+                    break;
+                case ChatWireMlKemCapability mlKemCap:
+                    await ApplyPeerMlKemAdvertisementFromWireAsync(mlKemCap, cancellationToken)
+                        .ConfigureAwait(false);
                     break;
             }
         }
@@ -768,7 +1286,14 @@ public sealed class ChatP2PSession : IAsyncDisposable
         else
         {
             var text = Encoding.UTF8.GetString(payload);
-            if (!TryHandleSessionCryptoProbeText(text, cancellationToken))
+            if (SessionCryptoProbe.LooksLikeTestMessage(text))
+            {
+                if (!TryHandleSessionCryptoProbeText(text, cancellationToken))
+                    _logger.LogWarning(
+                        "Chat {ChatId}: ignored malformed/unmatched session test frame (not shown in UI)",
+                        _chat.Id);
+            }
+            else
             {
                 _ = await _repo.AddMessageAsync(_chat.Id, false, text).ConfigureAwait(false);
                 shouldNotify = true;
@@ -778,31 +1303,91 @@ public sealed class ChatP2PSession : IAsyncDisposable
         return shouldNotify;
     }
 
-    private void OnInviteReceived(object? sender, InviteMessage msg)
+    /// <summary>
+    ///     Peer (re)invite / ChatRequest arrived: reload route/key from DB.
+    ///     An existing AES session is kept. The leader probes only while the session is not yet
+    ///     confirmed; keys are replaced only when that probe fails. A changed peer public key
+    ///     still clears the session in <see cref="ApplyChatRow"/>.
+    /// </summary>
+    public async Task HandlePeerInviteResyncAsync(CancellationToken cancellationToken = default)
     {
-        if (!ShouldAcceptIncomingFrom(msg.RemoteAddress))
+        if (_cts == null)
             return;
-        var token = _cts?.Token ?? CancellationToken.None;
-        _ = Task.Run(async () =>
+        if (Interlocked.CompareExchange(ref _inviteResyncGate, 1, 0) != 0)
+            return;
+
+        try
         {
-            try
+            var now = DateTimeOffset.UtcNow;
+            if (now - _lastInviteResyncUtc < InviteResyncCooldown)
+                return;
+            _lastInviteResyncUtc = now;
+
+            using var linked = _cts is { IsCancellationRequested: false } sessionCts
+                ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, sessionCts.Token)
+                : null;
+            var token = linked?.Token ?? cancellationToken;
+
+            var isLeader = IsCryptoSessionLeader();
+            SetHandshakeStatus(ChatHandshakeStatus.InProgress);
+
+            var fresh = await _repo.GetChatAsync(_chat.Id).ConfigureAwait(false);
+            if (fresh != null)
+                ApplyChatRow(fresh);
+
+            if (TryGetCryptoSession(out _))
             {
-                await IncomingChatInviteHandler.TryAcceptAsync(msg.RawPayload, _auth, _repo,
-                    SendInviteRawAsync, msg.RemoteAddress, _routingSettings,
-                    _routingSettings?.EnableBluetoothTransport == false
-                        ? null
-                        : _routingSettings?.SelectedBluetoothAdapterMac,
-                    CancellationToken.None).ConfigureAwait(false);
+                _logger.LogInformation(
+                    "Chat {ChatId}: peer invite keeps crypto session until probe fails (role={Role}, drive={Drive})",
+                    _chat.Id, SessionRoleLabel(), isLeader);
+                if (isLeader && !_cryptoProbeRoundTripOk)
+                    _ = TryConfirmCryptoSessionAsync(token);
+                else
+                    RefreshHandshakeStatus();
+                return;
             }
-            catch
+
+            _logger.LogInformation(
+                "Chat {ChatId}: peer invite with no crypto session, establishing (role={Role}, drive={Drive})",
+                _chat.Id, SessionRoleLabel(), isLeader);
+
+            if (isLeader)
             {
-                // ignore
+                await EnsureSessionAsInitiatorAsync(token).ConfigureAwait(false);
+                _ = TryConfirmCryptoSessionAsync(token);
             }
-        }, token);
+            else
+            {
+                // Follower: ask the leader for a handshake once. Do not start probe retries.
+                try
+                {
+                    await SendSessionSetupRequestPacketAsync(token).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Chat {ChatId}: follower 0x04 after invite resync failed", _chat.Id);
+                }
+
+                RefreshHandshakeStatus();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            _logger.LogDebug("Chat {ChatId}: peer-invite resync canceled", _chat.Id);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Chat {ChatId}: peer-invite resync failed", _chat.Id);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _inviteResyncGate, 0);
+        }
     }
 
     /// <summary>
-    ///     Сохраняет новый IP/порт пира (прямой UDP), убирает цепочку ретрансляции и сбрасывает шифросессию.
+    ///     Сохраняет новый IP/порт пира (прямой UDP) и убирает цепочку ретрансляции.
+    ///     Уже установленная шифросессия сохраняется; новые ключи появляются только если проба не проходит.
     /// </summary>
     public async Task ApplyPeerEndpointAsync(string peerHost, int peerPort,
         CancellationToken cancellationToken = default)
@@ -819,26 +1404,39 @@ public sealed class ChatP2PSession : IAsyncDisposable
         _chat.PeerPort = peerPort;
         _chat.RelayRouteBlob = null;
         RebuildRouteFromChat();
-        await ResetCryptoStateAsync(cancellationToken).ConfigureAwait(false);
-        try
+        if (IsCryptoSessionLeader())
         {
-            await SendChatInviteWithRetryAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch
-        {
-            // ignore
-        }
+            try
+            {
+                await SendChatInviteWithRetryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // ignore
+            }
 
-        try
-        {
-            await EnsureSessionAsInitiatorAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch
-        {
-            // ignore
-        }
+            try
+            {
+                await EnsureSessionAsInitiatorAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // ignore
+            }
 
-        _ = TryConfirmCryptoSessionAsync(cancellationToken);
+            _ = TryConfirmCryptoSessionAsync(cancellationToken);
+        }
+        else
+        {
+            try
+            {
+                await SendSessionSetupRequestPacketAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // ignore
+            }
+        }
     }
 
     /// <summary>Временная отладка UI: сброс AES и повторная установка сессии по правилам лидера/подписчика.</summary>
@@ -847,10 +1445,18 @@ public sealed class ChatP2PSession : IAsyncDisposable
         if (_cts == null)
             throw new InvalidOperationException("Сессия чата не запущена.");
 
-        _logger.LogInformation("Chat {ChatId}: manual crypto reset and handshake requested", _chat.Id);
+        _logger.LogInformation("Chat {ChatId}: manual crypto reset and handshake requested (role={Role})",
+            _chat.Id, SessionRoleLabel());
         await ResetCryptoStateAsync(cancellationToken).ConfigureAwait(false);
-        await EnsureSessionAsInitiatorAsync(cancellationToken).ConfigureAwait(false);
-        _ = TryConfirmCryptoSessionAsync(cancellationToken);
+        if (IsCryptoSessionLeader())
+        {
+            await EnsureSessionAsInitiatorAsync(cancellationToken).ConfigureAwait(false);
+            _ = TryConfirmCryptoSessionAsync(cancellationToken);
+        }
+        else
+        {
+            await SendSessionSetupRequestPacketAsync(cancellationToken).ConfigureAwait(false);
+        }
     }
 
     /// <summary>Временная отладка UI: chat invite (frame 0x30) на адреса пира.</summary>
@@ -958,7 +1564,7 @@ public sealed class ChatP2PSession : IAsyncDisposable
         var host = BuildInviteHosts();
         var nid = CompressedNetworkId.FromShortString(_user.NetworkIdShort);
         var invite = ChatInviteCodec.Build(_user.Nickname, nid,
-            RsaKeySerializer.SerializePublic(_auth.GetCurrentPublicKey()), host, ChatInviteCodec.InviteUdpPort);
+            IdentityKeySerializer.SerializePublic(_auth.GetCurrentPublicKey()), host, ChatInviteCodec.InviteUdpPort);
         await SendInviteRouteRawAsync(invite, cancellationToken).ConfigureAwait(false);
         await SendSessionNegotiationAfterInviteAsync(cancellationToken).ConfigureAwait(false);
     }
@@ -1033,10 +1639,18 @@ public sealed class ChatP2PSession : IAsyncDisposable
 
     private void HookPresenceForPendingFlush()
     {
-        if (_localNetworkScanner == null || _presenceHooked)
+        if (_presenceHooked)
             return;
-        _localNetworkScanner.ClientsChanged += OnLanClientsChangedForPendingFlush;
-        _localNetworkScanner.DiscoveryPingReceived += OnDiscoveryPingForPendingFlush;
+        if (_localNetworkScanner != null)
+        {
+            _localNetworkScanner.ClientsChanged += OnLanClientsChangedForPendingFlush;
+            _localNetworkScanner.DiscoveryPingReceived += OnDiscoveryPingForPendingFlush;
+        }
+
+        var hostTransports = _runtime.AdditionalTransports;
+        if (hostTransports != null)
+            hostTransports.PeerPresenceSeen += OnHostTransportPresenceForPendingFlush;
+
         _presenceHooked = true;
     }
 
@@ -1045,6 +1659,7 @@ public sealed class ChatP2PSession : IAsyncDisposable
         lock (_pendingSync)
         {
             _pendingOutgoing.Clear();
+            _manualOutboundRetryIds.Clear();
         }
     }
 
@@ -1052,10 +1667,18 @@ public sealed class ChatP2PSession : IAsyncDisposable
     {
         ClearPendingOutgoing();
 
-        if (!_presenceHooked || _localNetworkScanner == null)
+        if (!_presenceHooked)
             return;
-        _localNetworkScanner.ClientsChanged -= OnLanClientsChangedForPendingFlush;
-        _localNetworkScanner.DiscoveryPingReceived -= OnDiscoveryPingForPendingFlush;
+        if (_localNetworkScanner != null)
+        {
+            _localNetworkScanner.ClientsChanged -= OnLanClientsChangedForPendingFlush;
+            _localNetworkScanner.DiscoveryPingReceived -= OnDiscoveryPingForPendingFlush;
+        }
+
+        var hostTransports = _runtime.AdditionalTransports;
+        if (hostTransports != null)
+            hostTransports.PeerPresenceSeen -= OnHostTransportPresenceForPendingFlush;
+
         _presenceHooked = false;
     }
 
@@ -1124,9 +1747,57 @@ public sealed class ChatP2PSession : IAsyncDisposable
     {
         if (!HasPendingOutgoing())
             return;
-        if (!_localNetworkScanner!.IsPeerSeenRecentlyOnLan(_chat.PeerNetworkIdShort))
+        // Peer is back online when seen on LAN or on a host transport (e.g. mesh presence within the freshness window).
+        if (!_localNetworkScanner!.IsPeerSeenRecentlyOnLan(_chat.PeerNetworkIdShort) && !IsPeerSeenOnHostTransport())
             return;
         StartFlushPendingInBackground();
+    }
+
+    /// <summary>Mesh/LoRa peers ping once per minute: treat a peer seen by the host transport as online.</summary>
+    private bool IsPeerSeenOnHostTransport()
+    {
+        var peerShort = _chat.PeerNetworkIdShort?.Trim();
+        if (string.IsNullOrWhiteSpace(peerShort))
+            return false;
+        return _runtime.AdditionalTransports?.IsPeerRecentlySeen(peerShort) == true;
+    }
+
+    private void OnHostTransportPresenceForPendingFlush(object? sender, string peerNetworkIdShort)
+    {
+        if (string.IsNullOrWhiteSpace(_chat.PeerNetworkIdShort))
+            return;
+        if (!ChatRepository.PeerNetworkIdsEqual(peerNetworkIdShort, _chat.PeerNetworkIdShort))
+            return;
+
+        MergeAdditionalTransportPeerAddresses();
+        PreferAdditionalTransportEndpoint();
+        var token = _cts?.Token ?? CancellationToken.None;
+
+        // Peer is on the mesh: keep LoRa handshake alive until probe/crypto is ready both sides.
+        if (!IsCryptoSessionLeader() && !IsFollowerCryptoReady())
+            _ = SendSessionSetupRequestQuietAsync(token);
+        else if (IsCryptoSessionLeader() && !_cryptoProbeRoundTripOk)
+            _ = ResendLeaderHandshakeQuietAsync(token);
+
+        if (!HasPendingOutgoing())
+            return;
+        StartFlushPendingInBackground();
+    }
+
+    private async Task ResendLeaderHandshakeQuietAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await EnsureSessionAsInitiatorAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // shutting down
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Chat {ChatId}: leader handshake resend on mesh presence failed", _chat.Id);
+        }
     }
 
     private void OnDiscoveryPingForPendingFlush(object? sender, DiscoveryPingReceivedEventArgs e)
@@ -1196,6 +1867,14 @@ public sealed class ChatP2PSession : IAsyncDisposable
                 var row = await _repo.GetMessageAsync(nextId, includePayloadBlob: false).ConfigureAwait(false);
                 if (row == null || row.ChatId != _chat.Id || !row.Outgoing)
                 {
+                    ForgetManualOutboundRetry(nextId);
+                    DequeuePendingOutgoingHead(nextId);
+                    continue;
+                }
+
+                if (ShouldSkipLoRaAutoRetry(row, nextId))
+                {
+                    await MarkOutboundWaitingForManualRetryAsync(nextId).ConfigureAwait(false);
                     DequeuePendingOutgoingHead(nextId);
                     continue;
                 }
@@ -1207,6 +1886,7 @@ public sealed class ChatP2PSession : IAsyncDisposable
                         row = await _repo.GetMessageAsync(nextId, includePayloadBlob: true).ConfigureAwait(false);
                         if (row == null || row.ChatId != _chat.Id || !row.Outgoing)
                         {
+                            ForgetManualOutboundRetry(nextId);
                             DequeuePendingOutgoingHead(nextId);
                             continue;
                         }
@@ -1214,17 +1894,33 @@ public sealed class ChatP2PSession : IAsyncDisposable
 
                     var wire = BuildOutgoingWire(row);
                     await DeliverOutgoingWireAsync(nextId, wire, cancellationToken).ConfigureAwait(false);
+                    ForgetManualOutboundRetry(nextId);
                 }
                 catch (OperationCanceledException)
                 {
                     // Keep Pending at head for a later retry / presence flush.
                     throw;
                 }
-                catch (Exception ex) when (IsDeferrableSendFailure(ex) && CanQueueUntilPeerSeenOnLan())
+                catch (Exception ex) when (IsUdpUnavailableError(ex) && _udpFallbackApplied == 0)
                 {
-                    _logger.LogDebug(ex,
-                        "Chat {ChatId}: deferring outbound message {MessageId} until peer is seen on LAN",
+                    _logger.LogWarning(ex,
+                        "Chat {ChatId}: error while establishing connection by UDP, applying fallback",
+                        _chat.Id);
+                    _udpOutboundUnavailable = true;
+                    await TryApplyUdpUnavailableWorkaroundAsync(cancellationToken, flushUnsent: false)
+                        .ConfigureAwait(false);
+                    await EnqueueLatestUnsentMessagesAsync(cancellationToken, startWorker: false)
+                        .ConfigureAwait(false);
+                    continue;
+                }
+                catch (Exception ex) when (IsDeferrableSendFailure(ex) &&
+                                           (CanQueueUntilPeerSeenOnLan() || HasHostTransportEndpoint()))
+                {
+                    _logger.LogInformation(ex,
+                        "Chat {ChatId}: deferring outbound message {MessageId} (crypto/path not ready; LAN or LoRa presence will retry)",
                         _chat.Id, nextId);
+                    MergeAdditionalTransportPeerAddresses();
+                    PreferAdditionalTransportEndpoint();
                     HookPresenceForPendingFlush();
                     return;
                 }
@@ -1244,6 +1940,7 @@ public sealed class ChatP2PSession : IAsyncDisposable
                             "Chat {ChatId}: failed to mark message {MessageId} as failed", _chat.Id, nextId);
                     }
 
+                    ForgetManualOutboundRetry(nextId);
                     DequeuePendingOutgoingHead(nextId);
                     continue;
                 }
@@ -1266,10 +1963,64 @@ public sealed class ChatP2PSession : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// LoRa is the only usable outbound path: no UDP, no BLE peer endpoint, no messenger-server pin.
+    /// </summary>
+    private bool IsLoRaOnlyOutboundPath()
+    {
+        if (IsCommunicatingViaMessengerServer)
+            return false;
+        if (IsUdpOutboundReady())
+            return false;
+        if (IsTransportEnabled(TransportKind.Bluetooth) && TryGetPeerBluetoothMac(out _))
+            return false;
+        return HasHostTransportEndpoint() || IsMeshtasticPathActive;
+    }
+
+    private bool IsManualOutboundRetry(int messageId)
+    {
+        lock (_pendingSync)
+            return _manualOutboundRetryIds.Contains(messageId);
+    }
+
+    private void ForgetManualOutboundRetry(int messageId)
+    {
+        lock (_pendingSync)
+            _manualOutboundRetryIds.Remove(messageId);
+    }
+
+    private bool ShouldSkipLoRaAutoRetry(ChatMessageEntity row, int messageId)
+    {
+        if (!IsLoRaOnlyOutboundPath())
+            return false;
+        if (IsManualOutboundRetry(messageId))
+            return false;
+        return LoRaOutboundRetryPolicy.IsOlderThanAutoRetryWindow(row.SentUtcTicks, DateTime.UtcNow);
+    }
+
+    private async Task MarkOutboundWaitingForManualRetryAsync(int messageId)
+    {
+        ForgetManualOutboundRetry(messageId);
+        try
+        {
+            await _repo.UpdateMessageDeliveryStatusAsync(messageId, MessageDeliveryStatus.Failed)
+                .ConfigureAwait(false);
+            RaiseMessagesChanged();
+            _logger.LogInformation(
+                "Chat {ChatId}: LoRa-only — message {MessageId} older than {MaxAgeSeconds}s; waiting for manual retry (!)",
+                _chat.Id, messageId, LoRaOutboundRetryPolicy.AutoRetryMaxAge.TotalSeconds);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex,
+                "Chat {ChatId}: could not mark message {MessageId} for manual LoRa retry", _chat.Id, messageId);
+        }
+    }
+
     private static bool OutgoingWireNeedsPayloadBlob(ChatMessageEntity row) =>
         row.PayloadKind is (int)ChatPayloadKind.File or (int)ChatPayloadKind.Image;
 
-    private static byte[] BuildOutgoingWire(ChatMessageEntity row)
+    private byte[] BuildOutgoingWire(ChatMessageEntity row)
     {
         return row.PayloadKind switch
         {
@@ -1290,8 +2041,163 @@ public sealed class ChatP2PSession : IAsyncDisposable
                 row.TransferPort,
                 row.TransferExpiresUtcTicks,
                 string.IsNullOrWhiteSpace(row.TransferId) ? null : row.TransferId)),
-            _ => ChatWireCodec.EncodeText(row.Text)
+            _ => EncodeTextPreferringDictionary(row.Text)
         };
+    }
+
+    private byte[] EncodeTextPreferringDictionary(string text)
+    {
+        var raw = ChatWireCodec.EncodeText(text);
+        Dictionary<string, VocabAcceptEntry>? accepted;
+        lock (_sync)
+            accepted = _vocabAccepted;
+        if (accepted == null || !VocabularyCatalog.IsInitialized)
+            return raw;
+
+        // Prefer language matching the script (Cyrillic → RU, else EN), then remaining negotiated langs.
+        foreach (var lang in PreferredVocabLanguages(text, accepted.Keys))
+        {
+            if (!accepted.TryGetValue(lang, out var entry) || entry.IsUncompressed || entry.Blake3Hex == null)
+                continue;
+            if (!VocabularyCatalog.Instance.TryGet(lang, entry.Version, entry.Blake3Hex, out var pack) ||
+                pack == null)
+                continue;
+            var payload = DictionaryTextCodec.TryEncode(text, pack);
+            if (payload == null)
+                continue;
+            var framed = ChatWireCodec.EncodeCompressedText(lang, entry.Version, payload);
+            if (framed.Length < raw.Length)
+                return framed;
+        }
+
+        return raw;
+    }
+
+    private static IEnumerable<string> PreferredVocabLanguages(string text, IEnumerable<string> available)
+    {
+        var set = new HashSet<string>(available, StringComparer.OrdinalIgnoreCase);
+        var preferRu = text.Any(static c => c is >= '\u0400' and <= '\u04FF');
+        if (preferRu && set.Contains("RU"))
+            yield return "RU";
+        if (set.Contains("EN"))
+            yield return "EN";
+        foreach (var lang in set.OrderBy(l => l, StringComparer.Ordinal))
+        {
+            if (lang is "RU" or "EN")
+                continue;
+            yield return lang.ToUpperInvariant();
+        }
+
+        if (!preferRu && set.Contains("RU"))
+            yield return "RU";
+    }
+
+    private bool TryDecodeCompressedText(ChatWireCompressedText compressed, out string text)
+    {
+        text = "";
+        if (!VocabularyCatalog.IsInitialized)
+            return false;
+        Dictionary<string, VocabAcceptEntry>? accepted;
+        lock (_sync)
+            accepted = _vocabAccepted;
+        var lang = compressed.Language.Trim().ToUpperInvariant();
+        string? hash = null;
+        if (accepted != null &&
+            accepted.TryGetValue(lang, out var entry) &&
+            !entry.IsUncompressed)
+            hash = entry.Blake3Hex;
+        // Follower may decode using local pack matching version before accept is stored on both sides.
+        VocabularyPack? pack = null;
+        if (hash != null &&
+            VocabularyCatalog.Instance.TryGet(lang, compressed.DictVersion, hash, out pack) &&
+            pack != null)
+            return DictionaryTextCodec.TryDecode(compressed.Payload, pack, out text);
+
+        pack = VocabularyCatalog.Instance.PacksForLanguage(lang)
+            .FirstOrDefault(p => p.Version == compressed.DictVersion);
+        return pack != null && DictionaryTextCodec.TryDecode(compressed.Payload, pack, out text);
+    }
+
+    private async Task HandleVocabOfferAsync(ChatWireVocabOffer offer, CancellationToken cancellationToken)
+    {
+        if (IsCryptoSessionLeader())
+        {
+            _logger.LogDebug("Chat {ChatId}: ignored vocab offer on leader", _chat.Id);
+            return;
+        }
+
+        if (!VocabularyCatalog.IsInitialized ||
+            !VocabularyNegotiation.TryParseOffer(offer.OfferText, out var parsed))
+        {
+            _logger.LogWarning("Chat {ChatId}: vocab offer parse failed", _chat.Id);
+            return;
+        }
+
+        var accept = VocabularyNegotiation.SelectAccept(parsed, VocabularyCatalog.Instance);
+        lock (_sync)
+            _vocabAccepted = accept;
+        var acceptText = VocabularyNegotiation.FormatAccept(accept);
+        _logger.LogInformation("Chat {ChatId}: vocab accept → {Accept}", _chat.Id, acceptText);
+        var wire = ChatWireCodec.EncodeVocabAccept(acceptText);
+        try
+        {
+            await DeliverControlWireAsync(wire, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Chat {ChatId}: vocab accept send failed", _chat.Id);
+        }
+    }
+
+    private void HandleVocabAccept(ChatWireVocabAccept accept)
+    {
+        if (!IsCryptoSessionLeader())
+        {
+            _logger.LogDebug("Chat {ChatId}: ignored vocab accept on follower", _chat.Id);
+            return;
+        }
+
+        if (!VocabularyNegotiation.TryParseAccept(accept.AcceptText, out var parsed))
+        {
+            _logger.LogWarning("Chat {ChatId}: vocab accept parse failed", _chat.Id);
+            return;
+        }
+
+        lock (_sync)
+            _vocabAccepted = parsed;
+        _logger.LogInformation("Chat {ChatId}: vocab negotiation locked ← {Accept}", _chat.Id, accept.AcceptText);
+    }
+
+    private async Task ShareVocabOfferAfterEstablishAsync(CancellationToken cancellationToken)
+    {
+        if (!IsCryptoSessionLeader() || !VocabularyCatalog.IsInitialized)
+            return;
+        try
+        {
+            var offer = VocabularyCatalog.Instance.BuildOffer();
+            if (offer.Count == 0)
+                return;
+            var offerText = VocabularyNegotiation.FormatOffer(offer);
+            _logger.LogInformation("Chat {ChatId}: vocab offer → {Offer}", _chat.Id, offerText);
+            var wire = ChatWireCodec.EncodeVocabOffer(offerText);
+            await DeliverControlWireAsync(wire, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Chat {ChatId}: vocab offer send failed", _chat.Id);
+        }
+    }
+
+    private async Task DeliverControlWireAsync(byte[] wire, CancellationToken cancellationToken)
+    {
+        // Best-effort control frame over the same encrypted messenger path as UserInfo.
+        if (_messenger == null)
+            return;
+        var dests = BuildOrderedDirectPeerAddresses();
+        if (dests.Count > 0)
+            await _messenger.SendBinaryAsyncExpectAck(wire, dests, cancellationToken).ConfigureAwait(false);
+        else if (_peerAddress != null)
+            await _messenger.SendBinaryAsync(wire, _peerAddress, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task DeliverOutgoingWireAsync(int messageId, byte[] wire, CancellationToken cancellationToken)
@@ -1304,20 +2210,15 @@ public sealed class ChatP2PSession : IAsyncDisposable
         await _guaranteedDelivery.ExecuteAsync(
             async ct =>
             {
-                var servers = _runtime.MessengerServers;
-                if (servers != null)
+                var acceptedId = await TryServerDeliveryAsync(wire, ct).ConfigureAwait(false);
+                if (!string.IsNullOrEmpty(acceptedId))
                 {
-                    var acceptedId = await servers.TryDeliverWireAsync(_chat, _user, wire, ct)
+                    // Register immediately so a fast peer receipt can correlate even if we crash
+                    // before the outer Sent update.
+                    await _repo.RegisterOutgoingServerMessageAsync(acceptedId, messageId, _chat.Id)
                         .ConfigureAwait(false);
-                    if (!string.IsNullOrEmpty(acceptedId))
-                    {
-                        // Register immediately so a fast peer receipt can correlate even if we crash
-                        // before the outer Sent update.
-                        await _repo.RegisterOutgoingServerMessageAsync(acceptedId, messageId, _chat.Id)
-                            .ConfigureAwait(false);
-                        serverMessageId = acceptedId;
-                        return;
-                    }
+                    serverMessageId = acceptedId;
+                    return;
                 }
 
                 await EnsureSessionAsInitiatorAsync(ct).ConfigureAwait(false);
@@ -1329,14 +2230,34 @@ public sealed class ChatP2PSession : IAsyncDisposable
                 if (_messenger == null || !TryGetCryptoSession(out _))
                     throw new InvalidOperationException("P2P crypto session is not ready for outbound delivery.");
 
+                MergeAdditionalTransportPeerAddresses();
                 if (string.IsNullOrEmpty(_chat.RelayRouteBlob))
                 {
                     var dests = BuildOrderedDirectPeerAddresses();
+                    if (dests.Count == 0)
+                        throw new InvalidOperationException(
+                            "No ready peer endpoints for P2P delivery (UDP/BLE/LoRa).");
+                    _logger.LogInformation(
+                        "Chat {ChatId}: P2P send message {MessageId} wireLen={WireLen} via {DestCount} endpoint(s): {Endpoints}",
+                        _chat.Id, messageId, wire.Length, dests.Count,
+                        string.Join(", ", dests.Select(FormatTransportAddress)));
+                    // One check while waiting for the peer delivery ACK.
+                    await _repo.UpdateMessageDeliveryStatusAsync(messageId, MessageDeliveryStatus.Sent)
+                        .ConfigureAwait(false);
+                    RaiseMessagesChanged();
                     await _messenger.SendBinaryAsyncExpectAck(wire, dests, ct).ConfigureAwait(false);
+                    NoteEncryptedPathProof(ct);
+                    _logger.LogInformation(
+                        "Chat {ChatId}: delivery ACK received for message {MessageId}",
+                        _chat.Id, messageId);
                 }
                 else
                 {
+                    _logger.LogInformation(
+                        "Chat {ChatId}: P2P relay send message {MessageId} via {Endpoint}",
+                        _chat.Id, messageId, FormatTransportAddress(_peerAddress!));
                     await _messenger.SendBinaryAsync(wire, _peerAddress!, ct).ConfigureAwait(false);
+                    NoteEncryptedPathProof(ct);
                 }
             },
             null,
@@ -1352,7 +2273,7 @@ public sealed class ChatP2PSession : IAsyncDisposable
         }
         else
         {
-            // P2P path: ExpectAck (or relay send) already completed — peer-side delivery confirmed.
+            // P2P path: ExpectAck completed with a real peer ACK (or relay send finished).
             await _repo.UpdateMessageDeliveryStatusAsync(messageId, MessageDeliveryStatus.Delivered)
                 .ConfigureAwait(false);
         }
@@ -1369,10 +2290,7 @@ public sealed class ChatP2PSession : IAsyncDisposable
         await _guaranteedDelivery.ExecuteAsync(
             async ct =>
             {
-                var servers = _runtime.MessengerServers;
-                if (servers != null &&
-                    !string.IsNullOrEmpty(
-                        await servers.TryDeliverWireAsync(_chat, _user, wire, ct).ConfigureAwait(false)))
+                if (!string.IsNullOrEmpty(await TryServerDeliveryAsync(wire, ct).ConfigureAwait(false)))
                     return;
 
                 await EnsureSessionAsInitiatorAsync(ct).ConfigureAwait(false);
@@ -1391,6 +2309,8 @@ public sealed class ChatP2PSession : IAsyncDisposable
                 {
                     await _messenger.SendBinaryAsync(wire, _peerAddress!, ct).ConfigureAwait(false);
                 }
+
+                NoteEncryptedPathProof(ct);
             },
             null,
             false,
@@ -1398,11 +2318,100 @@ public sealed class ChatP2PSession : IAsyncDisposable
             deliveryToken).ConfigureAwait(false);
     }
 
+    /// <summary>TRL-7: push local AboutMe + Avatar to this chat peer (not stored in chat history).</summary>
+    public async Task SendLocalUserInfoAsync(CancellationToken cancellationToken = default)
+    {
+        var user = _auth.CurrentUser ?? _user;
+        var about = user.AboutMe ?? "";
+        var wire = ChatWireCodec.EncodeUserInfo(about, user.Avatar ?? Array.Empty<byte>());
+        await SendWireAsync(wire, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task ApplyIncomingUserInfoAsync(ChatWireUserInfo info, CancellationToken cancellationToken)
+    {
+        var store = _runtime.PeerProfiles;
+        if (store == null)
+            return;
+
+        try
+        {
+            var peerId = CompressedNetworkId.FromShortString(_chat.PeerNetworkIdShort);
+            var nick = string.IsNullOrWhiteSpace(_chat.PeerNickname) ? null : _chat.PeerNickname.Trim();
+            await store.UpsertAsync(peerId, nick, info.AboutMe ?? "", info.Avatar, cancellationToken)
+                .ConfigureAwait(false);
+            _runtime.LocalScan.ApplyCachedAboutMe(peerId, info.AboutMe ?? "");
+            _logger.LogInformation(
+                "Chat {ChatId}: applied peer UserInfo (aboutLen={AboutLen}, avatarBytes={AvatarBytes})",
+                _chat.Id, info.AboutMe?.Length ?? 0, info.Avatar?.Length ?? 0);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Chat {ChatId}: failed to apply incoming UserInfo (best-effort)", _chat.Id);
+        }
+    }
+
+    private void MarkCryptoSessionEstablished(CancellationToken cancellationToken)
+    {
+        var firstTime = !_cryptoProbeRoundTripOk;
+        _cryptoProbeRoundTripOk = true;
+        _lastEncryptedPathProofUtc = DateTimeOffset.UtcNow;
+        lock (_sync)
+        {
+            // Unblock an in-flight test_send waiter when proof arrives via delivery ACK / inbound decrypt.
+            _cryptoProbeOkAwaiter?.TrySetResult(true);
+        }
+
+        RefreshHandshakeStatus();
+        if (!firstTime || _userInfoSharedAfterEstablish)
+            return;
+        _userInfoSharedAfterEstablish = true;
+        _ = ShareLocalUserInfoAfterEstablishAsync(cancellationToken);
+        _ = ShareVocabOfferAfterEstablishAsync(cancellationToken);
+    }
+
+    /// <summary>
+    ///     Live encrypted traffic (peer delivery ACK or decrypted inbound) proves the AES path.
+    ///     On LoRa the dedicated crypto probe is often lost to duty-cycle/chunking; do not wipe keys
+    ///     while this proof is fresh.
+    /// </summary>
+    private void NoteEncryptedPathProof(CancellationToken cancellationToken)
+    {
+        _lastEncryptedPathProofUtc = DateTimeOffset.UtcNow;
+        if (_cryptoProbeRoundTripOk)
+            return;
+        if (!_handshakeWeInitiated && !TryGetCryptoSession(out _))
+            return;
+        MarkCryptoSessionEstablished(cancellationToken);
+        _logger.LogInformation(
+            "Chat {ChatId}: crypto session confirmed via live encrypted traffic (role={Role})",
+            _chat.Id, SessionRoleLabel());
+    }
+
+    private bool HasFreshEncryptedPathProof() =>
+        DateTimeOffset.UtcNow - _lastEncryptedPathProofUtc < EncryptedPathProofFreshness;
+
+    private async Task ShareLocalUserInfoAfterEstablishAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await SendLocalUserInfoAsync(cancellationToken).ConfigureAwait(false);
+            _logger.LogInformation("Chat {ChatId}: shared local UserInfo after session establish", _chat.Id);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _userInfoSharedAfterEstablish = false;
+            _logger.LogWarning(ex, "Chat {ChatId}: UserInfo share after establish failed (best-effort)", _chat.Id);
+        }
+    }
+
     public async ValueTask RetryFailedMessageAsync(int messageId, CancellationToken cancellationToken = default)
     {
         var row = await _repo.GetMessageAsync(messageId).ConfigureAwait(false);
         if (row == null || row.ChatId != _chat.Id || !row.Outgoing)
             return;
+
+        lock (_pendingSync)
+            _manualOutboundRetryIds.Add(messageId);
 
         await _repo.UpdateMessageDeliveryStatusAsync(messageId, MessageDeliveryStatus.Pending).ConfigureAwait(false);
         RaiseMessagesChanged();
@@ -1417,12 +2426,13 @@ public sealed class ChatP2PSession : IAsyncDisposable
         if (text.Length > MaxMessageChars)
             throw new ArgumentException($"Message is too long. Max length is {MaxMessageChars} characters.",
                 nameof(text));
+        EnsureMeshtasticAllowsText(text);
 
         var messageId = await _repo.AddMessageAsync(_chat.Id, true, text, MessageDeliveryStatus.Pending)
             .ConfigureAwait(false);
         RaiseMessagesChanged();
 
-        var wire = ChatWireCodec.EncodeText(text);
+        var wire = EncodeTextPreferringDictionary(text);
         QueueOutgoingDelivery(messageId, wire, cancellationToken);
     }
 
@@ -1450,10 +2460,19 @@ public sealed class ChatP2PSession : IAsyncDisposable
     {
         if (imageBytes.Length == 0)
             throw new ArgumentException("Image is empty.", nameof(imageBytes));
-        _media.ValidateMime(mimeType);
-        _media.ValidateSize(imageBytes.Length);
+
+        EnsureMeshtasticAllowsBinary();
 
         var bytes = imageBytes.ToArray();
+        if (_chat.IsBot)
+        {
+            BotAttachmentPolicy.ValidateSend(mimeType, bytes.Length, CurrentTrafficQuality, _media);
+            await QueueBotBinaryAsync("image", "image", mimeType, bytes, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        _media.ValidateMime(mimeType);
+        _media.ValidateSize(imageBytes.Length, CurrentTrafficQuality);
         await CreateAndSendTransferOfferAsync("image", "image", mimeType, bytes, cancellationToken)
             .ConfigureAwait(false);
     }
@@ -1463,21 +2482,61 @@ public sealed class ChatP2PSession : IAsyncDisposable
     {
         if (fileBytes.Length == 0)
             throw new ArgumentException("File is empty.", nameof(fileBytes));
-        _media.ValidateDocumentMime(mimeType);
-        _media.ValidateDocumentSize(fileBytes.Length);
+
+        EnsureMeshtasticAllowsBinary();
 
         var bytes = fileBytes.ToArray();
         var safeName = Path.GetFileName(fileName.Trim());
         if (string.IsNullOrEmpty(safeName))
             safeName = "file";
 
-        var payloadKind = mimeType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)
+        if (_chat.IsBot)
+        {
+            BotAttachmentPolicy.ValidateSend(mimeType, bytes.Length, CurrentTrafficQuality, _media);
+            var botKind = BotAttachmentPolicy.TryClassify(mimeType, out var classified)
+                ? classified
+                : BotAttachmentKind.Document;
+            var payloadKind = botKind switch
+            {
+                BotAttachmentKind.Image => "image",
+                BotAttachmentKind.Audio => "audio",
+                BotAttachmentKind.Video => "video",
+                _ => "document"
+            };
+            await QueueBotBinaryAsync(payloadKind, safeName, mimeType, bytes, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        _media.ValidateDocumentMime(mimeType);
+        _media.ValidateFileSize(mimeType, fileBytes.Length, CurrentTrafficQuality);
+
+        var isVideo = mimeType.StartsWith("video/", StringComparison.OrdinalIgnoreCase);
+        var payloadKindHuman = mimeType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)
             ? "voice"
-            : mimeType.StartsWith("video/", StringComparison.OrdinalIgnoreCase)
+            : isVideo
                 ? "video"
                 : "document";
-        await CreateAndSendTransferOfferAsync(payloadKind, safeName, mimeType, bytes, cancellationToken)
+        await CreateAndSendTransferOfferAsync(payloadKindHuman, safeName, mimeType, bytes, cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    /// <summary>SHO-29 / TRL-33: Meshtastic cannot carry voice/image/document blobs.</summary>
+    private void EnsureMeshtasticAllowsBinary()
+    {
+        if (!IsMeshtasticPathActive)
+            return;
+        throw new InvalidOperationException(
+            "Binary transfers (voice, images, documents) are not allowed on the Meshtastic path.");
+    }
+
+    /// <summary>SHO-29 / TRL-33: Meshtastic outbound text is capped at <see cref="MaxMeshtasticMessageChars"/>.</summary>
+    private void EnsureMeshtasticAllowsText(string text)
+    {
+        if (!IsMeshtasticPathActive || text.Length <= MaxMeshtasticMessageChars)
+            return;
+        throw new ArgumentException(
+            $"Text over {MaxMeshtasticMessageChars} characters is not allowed on the Meshtastic path.",
+            nameof(text));
     }
 
     public async Task RequestBinaryDownloadAsync(int messageId, CancellationToken cancellationToken = default)
@@ -1488,7 +2547,11 @@ public sealed class ChatP2PSession : IAsyncDisposable
 
         var state = (ChatTransferState)row.TransferState;
         if (state == ChatTransferState.Received && row.ImageBlob is { Length: > 0 })
+        {
+            if (_chat.IsBot && row.TransferChunkCount > 0)
+                await ReceiptBotBlobAsync(row, cancellationToken).ConfigureAwait(false);
             return;
+        }
         if (state == ChatTransferState.Transferring)
             return;
 
@@ -1504,6 +2567,9 @@ public sealed class ChatP2PSession : IAsyncDisposable
 
             if (await TryReceiveBlobFromMessengerServersAsync(row, cancellationToken).ConfigureAwait(false))
                 return;
+
+            if (_chat.IsBot)
+                throw new InvalidOperationException("Не удалось скачать вложение бота.");
 
             var localHost = TryResolveLocalHost() ?? "127.0.0.1";
             var lease = await _tcpTransfer.CreateListenerAsync(row.TransferId, row.TransferToken, TimeSpan.FromSeconds(45),
@@ -1556,14 +2622,52 @@ public sealed class ChatP2PSession : IAsyncDisposable
             return false;
 
         var hint = LooksLikeHttpBaseUrl(row.TransferHost) ? row.TransferHost : null;
-        var ciphertext = await servers.TryDownloadBlobAsync(blobId, hint, cancellationToken).ConfigureAwait(false);
+        byte[]? ciphertext;
+        if (_chat.IsBot && row.TransferChunkCount > 0)
+        {
+            ciphertext = await servers.TryDownloadBotChunksAsync(
+                    blobId,
+                    hint,
+                    row.TransferChunkCount,
+                    row.TransferToken,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+        else
+        {
+            ciphertext = await servers.TryDownloadBlobAsync(
+                    blobId, hint, cancellationToken, botServersOnly: _chat.IsBot)
+                .ConfigureAwait(false);
+        }
+
         if (ciphertext == null || ciphertext.Length == 0)
             return false;
 
         byte[] wire;
         try
         {
-            wire = MessengerServerPayloadCodec.Decrypt(ciphertext, _auth.GetCurrentPrivateKey());
+            var opened = MessengerServerPayloadCodec.Open(
+                ciphertext,
+                _auth.GetCurrentPrivateKey(),
+                _chat.PeerNetworkIdShort,
+                ServerCipherSessionStore.Shared);
+            if (opened.ChatWire == null)
+                return false;
+            if (opened.ResponseEnvelope is { Length: > 0 } response)
+            {
+                try
+                {
+                    await servers.TryDeliverRawEnvelopeAsync(
+                            _chat.PeerNetworkIdShort, _user, response, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogDebug(ex, "Chat {ChatId}: session probe ack after blob download failed", _chat.Id);
+                }
+            }
+
+            wire = opened.ChatWire;
         }
         catch
         {
@@ -1580,16 +2684,22 @@ public sealed class ChatP2PSession : IAsyncDisposable
         switch (parsed)
         {
             case ChatWireImage img:
-                _media.ValidateMime(img.MimeType);
-                _media.ValidateSize(img.ImageBytes.Length);
+                if (!_chat.IsBot)
+                {
+                    _media.ValidateMime(img.MimeType);
+                }
+
                 bytes = img.ImageBytes;
                 mimeType = img.MimeType;
                 fileName = string.IsNullOrWhiteSpace(row.TransferFileName) ? row.Text : row.TransferFileName;
                 kind = ChatPayloadKind.Image;
                 break;
             case ChatWireFile f:
-                _media.ValidateDocumentMime(f.MimeType);
-                _media.ValidateDocumentSize(f.FileBytes.Length);
+                if (!_chat.IsBot)
+                {
+                    _media.ValidateDocumentMime(f.MimeType);
+                }
+
                 bytes = f.FileBytes;
                 mimeType = f.MimeType;
                 fileName = string.IsNullOrWhiteSpace(f.FileName)
@@ -1611,7 +2721,10 @@ public sealed class ChatP2PSession : IAsyncDisposable
 
         try
         {
-            await servers.TryDeleteBlobAsync(blobId, cancellationToken).ConfigureAwait(false);
+            if (_chat.IsBot && row.TransferChunkCount > 0)
+                await ReceiptBotBlobAsync(row, cancellationToken).ConfigureAwait(false);
+            else
+                await servers.TryDeleteBlobAsync(blobId, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -1629,6 +2742,117 @@ public sealed class ChatP2PSession : IAsyncDisposable
         !string.IsNullOrWhiteSpace(host) &&
         (host.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
          host.StartsWith("http://", StringComparison.OrdinalIgnoreCase));
+
+    private async Task QueueBotBinaryAsync(
+        string payloadKind,
+        string fileName,
+        string mimeType,
+        byte[] bytes,
+        CancellationToken cancellationToken)
+    {
+        var messageId = await _repo
+            .AddFileMessageAsync(_chat.Id, true, fileName, mimeType, bytes, MessageDeliveryStatus.Pending)
+            .ConfigureAwait(false);
+        var serverMessageId = Guid.NewGuid().ToString("N");
+        var expires = DateTimeOffset.UtcNow.AddMinutes(2);
+        await _repo.PromoteFileToTransferOfferAsync(
+                messageId, serverMessageId, "", payloadKind, fileName, mimeType, bytes.Length, expires.UtcTicks)
+            .ConfigureAwait(false);
+        RaiseMessagesChanged();
+
+        var innerWire = payloadKind.Equals("image", StringComparison.OrdinalIgnoreCase)
+            ? ChatWireCodec.EncodeImage(mimeType, bytes)
+            : ChatWireCodec.EncodeFile(fileName, mimeType, bytes);
+
+        _ = _runtime.BinarySends.RunAsync(
+            CurrentTrafficQuality,
+            ct => CompleteBotBinaryAsync(
+                messageId, serverMessageId, innerWire, payloadKind, fileName, mimeType, bytes.Length, expires.UtcTicks, ct),
+            cancellationToken);
+    }
+
+    private async Task CompleteBotBinaryAsync(
+        int messageId,
+        string serverMessageId,
+        byte[] innerWire,
+        string payloadKind,
+        string fileName,
+        string mimeType,
+        int plaintextLength,
+        long expiresUtcTicks,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var servers = _runtime.MessengerServers ??
+                          throw new InvalidOperationException("Messenger-серверы не подключены.");
+            var uploaded = await servers
+                .TryUploadBotChunksAsync(_chat, _user, serverMessageId, innerWire, cancellationToken)
+                .ConfigureAwait(false);
+            if (uploaded == null)
+                throw new InvalidOperationException("Не удалось выложить вложение на messenger-сервер.");
+
+            await _repo.UpdateBotChunkLocatorAsync(
+                    messageId, uploaded.BaseUrl, uploaded.TotalChunks, uploaded.CiphertextSha256)
+                .ConfigureAwait(false);
+
+            var offer = new ChatWireTransferOffer(
+                serverMessageId,
+                uploaded.CiphertextSha256,
+                payloadKind,
+                fileName,
+                mimeType,
+                plaintextLength,
+                uploaded.BaseUrl,
+                0,
+                expiresUtcTicks,
+                serverMessageId,
+                uploaded.TotalChunks,
+                uploaded.CiphertextSha256);
+            var accepted = await servers.TryDeliverBotWireAsync(
+                    _chat,
+                    _user,
+                    ChatWireCodec.EncodeTransferOffer(offer),
+                    cancellationToken,
+                    serverMessageId)
+                .ConfigureAwait(false);
+            if (string.IsNullOrEmpty(accepted))
+                throw new InvalidOperationException("Не удалось доставить сообщение боту через messenger-сервер.");
+
+            await _repo.RegisterOutgoingServerMessageAsync(accepted, messageId, _chat.Id).ConfigureAwait(false);
+            await _repo.UpdateMessageDeliveryStatusAsync(messageId, MessageDeliveryStatus.Sent).ConfigureAwait(false);
+            RaiseMessagesChanged();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Chat {ChatId}: bot binary send failed for message {MessageId}", _chat.Id, messageId);
+            try
+            {
+                await _repo.UpdateMessageDeliveryStatusAsync(messageId, MessageDeliveryStatus.Failed)
+                    .ConfigureAwait(false);
+                await _repo.UpdateTransferStateAsync(messageId, ChatTransferState.Failed).ConfigureAwait(false);
+                RaiseMessagesChanged();
+            }
+            catch (Exception updateEx)
+            {
+                _logger.LogDebug(updateEx, "Chat {ChatId}: failed to mark bot binary {MessageId} as failed", _chat.Id,
+                    messageId);
+            }
+        }
+    }
+
+    private async Task ReceiptBotBlobAsync(ChatMessageEntity row, CancellationToken cancellationToken)
+    {
+        var servers = _runtime.MessengerServers;
+        if (servers == null || string.IsNullOrWhiteSpace(row.TransferId))
+            return;
+        var hint = LooksLikeHttpBaseUrl(row.TransferHost) ? row.TransferHost : null;
+        await servers.TrySubmitBotMessageReceiptAsync(row.TransferId.Trim(), hint, cancellationToken)
+            .ConfigureAwait(false);
+    }
 
     private async Task CreateAndSendTransferOfferAsync(string payloadKind, string fileName, string mimeType,
         byte[] bytes,
@@ -1730,7 +2954,8 @@ public sealed class ChatP2PSession : IAsyncDisposable
                 offer.SizeBytes,
                 host,
                 offer.Port,
-                offer.ExpiresUtcTicks)
+                offer.ExpiresUtcTicks,
+                offer.TotalChunks)
             .ConfigureAwait(false);
     }
 
@@ -1807,9 +3032,91 @@ public sealed class ChatP2PSession : IAsyncDisposable
             if (now - _lastDecryptRecoveryUtc < DecryptRecoveryCooldown)
                 return;
             _lastDecryptRecoveryUtc = now;
-            _logger.LogWarning("Chat {ChatId}: decrypt failure, starting crypto recovery", _chat.Id);
+            _logger.LogWarning("Chat {ChatId}: decrypt failure, starting crypto recovery (role={Role})",
+                _chat.Id, SessionRoleLabel());
+
+            // Live ACKs/decrypts prove the current AES path; a lone bad frame (often stale after
+            // LoRa reordering) must not wipe keys the peer is still using successfully.
+            if (HasFreshEncryptedPathProof() && TryGetCryptoSession(out _) && _messenger != null)
+            {
+                _logger.LogInformation(
+                    "Chat {ChatId}: decrypt failure soft recovery — keeping AES (fresh encrypted path proof)",
+                    _chat.Id);
+                if (!IsCryptoSessionLeader())
+                {
+                    try
+                    {
+                        await SendSessionSetupRequestPacketAsync(token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogDebug(ex, "Chat {ChatId}: follower 0x04 after decrypt failure failed", _chat.Id);
+                    }
+
+                    return;
+                }
+
+                byte[]? softResend;
+                lock (_sync)
+                    softResend = _lastLeaderHandshakeFrame is { Length: > 0 } frame ? frame : null;
+                if (softResend != null)
+                {
+                    try
+                    {
+                        _lastLeaderHandshakeSentUtc = DateTimeOffset.UtcNow;
+                        await SendRouteRawAsync(softResend, token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogDebug(ex, "Chat {ChatId}: leader soft 0x01 after decrypt failure failed", _chat.Id);
+                    }
+
+                    return;
+                }
+            }
+
+            if (TryGetCryptoSession(out _) && _messenger != null)
+            {
+                if (!IsCryptoSessionLeader())
+                {
+                    // Keep AES. Ask the leader to resend the same handshake; the leader probes and
+                    // rotates keys only when that probe fails.
+                    try
+                    {
+                        await SendSessionSetupRequestPacketAsync(token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogDebug(ex, "Chat {ChatId}: follower 0x04 after decrypt failure failed", _chat.Id);
+                    }
+
+                    return;
+                }
+
+                _logger.LogInformation(
+                    "Chat {ChatId}: decrypt failure — probing existing session before any re-key (role={Role})",
+                    _chat.Id, SessionRoleLabel());
+                _handshakeWeInitiated = true;
+                _cryptoProbeRoundTripOk = false;
+                _ = TryConfirmCryptoSessionAsync(token);
+                return;
+            }
 
             await ResetCryptoStateAsync(token).ConfigureAwait(false);
+            if (!IsCryptoSessionLeader())
+            {
+                try
+                {
+                    await SendSessionSetupRequestPacketAsync(token).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Chat {ChatId}: follower 0x04 after decrypt failure failed", _chat.Id);
+                }
+
+                return;
+            }
+
             await SendChatInviteWithRetryAsync(token).ConfigureAwait(false);
             await EnsureSessionAsInitiatorAsync(token).ConfigureAwait(false);
             _ = TryConfirmCryptoSessionAsync(token);
@@ -1841,13 +3148,20 @@ public sealed class ChatP2PSession : IAsyncDisposable
         {
             _cryptoProbeOkAwaiter?.TrySetCanceled();
             _cryptoProbeOkAwaiter = null;
+            _outstandingTestSendHash = null;
             CancelFollowerHandshakeWait();
             _handshakeWeInitiated = false;
             _cryptoProbeRoundTripOk = false;
+            _userInfoSharedAfterEstablish = false;
+            _lastEncryptedPathProofUtc = DateTimeOffset.MinValue;
             _messenger = null;
+            _pendingInboundCipher = null;
+            _pendingInboundCipherFrom = null;
+            _vocabAccepted = null;
         }
 
         ClearCryptoSession();
+        RefreshHandshakeStatus();
     }
 
     /// <summary>
@@ -1868,6 +3182,8 @@ public sealed class ChatP2PSession : IAsyncDisposable
         {
             if (!IsTransportEnabled(dest.Kind))
                 continue;
+            if (dest.Kind == TransportKind.Udp && _udpOutboundUnavailable)
+                continue;
 
             hadAttempt = true;
             try
@@ -1878,6 +3194,8 @@ public sealed class ChatP2PSession : IAsyncDisposable
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 last = ex;
+                if (dest.Kind == TransportKind.Udp && IsUdpUnavailableError(ex))
+                    _udpOutboundUnavailable = true;
             }
         }
 
@@ -1914,7 +3232,12 @@ public sealed class ChatP2PSession : IAsyncDisposable
                 return;
 
             default:
-                throw new InvalidOperationException($"Транспорт {destination.Kind} не поддерживается для invite.");
+                if (!IsTransportEnabled(destination.Kind))
+                    throw new InvalidOperationException($"Транспорт {destination.Kind} отключён.");
+                var extra = ResolveOutbound(destination)
+                            ?? throw new InvalidOperationException($"Транспорт {destination.Kind} недоступен.");
+                await extra.SendAsync(packet, destination, cancellationToken).ConfigureAwait(false);
+                return;
         }
     }
 
@@ -1926,12 +3249,13 @@ public sealed class ChatP2PSession : IAsyncDisposable
 
     /// <summary>
     ///     Отправка «сырых» пакетов handshake (0x01/0x04) на пира. Перебирает peer endpoints
-    ///     в порядке предпочтения (свежий <c>_peerAddress</c> первым), останавливается на первом успешном.
-    ///     Маршрут UDP идёт через общий data-сокет в <see cref="UserP2pRuntime" />, BT — через общий BT-транспорт.
+    ///     в порядке предпочтения и шлёт на <b>все</b> готовые транспорты (UDP + BLE + LoRa).
+    ///     UDP SendAsync часто «успешен» в никуда; early-return оставлял LoRa без 0x01/0x04.
     /// </summary>
     private async ValueTask SendRouteRawAsync(ReadOnlyMemory<byte> packet, CancellationToken cancellationToken)
     {
         Exception? last = null;
+        var anySuccess = false;
         foreach (var dest in BuildOrderedDirectPeerAddresses())
         {
             var transport = ResolveOutbound(dest);
@@ -1939,16 +3263,29 @@ public sealed class ChatP2PSession : IAsyncDisposable
                 continue;
             try
             {
+                var frame = packet.Length > 0 ? packet.Span[0] : (byte)0;
+                _logger.LogInformation(
+                    "Chat {ChatId}: TX raw 0x{Frame:X2} ({Bytes} bytes) → {Endpoint}",
+                    _chat.Id, frame, packet.Length, FormatTransportAddress(dest));
                 await transport.SendAsync(packet, dest, cancellationToken).ConfigureAwait(false);
-                return;
+                anySuccess = true;
+                // Bind MeshId → peer NetworkId on outbound so inbound 0x01/0x02 (no NetworkId in frame)
+                // are accepted even when presence 0x31 was skipped under duty cycle.
+                if (dest.Kind is not (TransportKind.Udp or TransportKind.Bluetooth or TransportKind.MessengerServer))
+                    TryRememberAdditionalPeer(dest);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 last = ex;
+                _logger.LogWarning(ex,
+                    "Chat {ChatId}: TX raw failed → {Endpoint}",
+                    _chat.Id, FormatTransportAddress(dest));
+                if (dest.Kind == TransportKind.Udp && IsUdpUnavailableError(ex))
+                    _udpOutboundUnavailable = true;
             }
         }
 
-        if (last != null)
+        if (!anySuccess && last != null)
             throw last;
     }
 
@@ -1967,16 +3304,23 @@ public sealed class ChatP2PSession : IAsyncDisposable
     {
         var message = _runtime.Message
                       ?? throw new InvalidOperationException("Message transceiver is not initialized.");
+        _logger.LogInformation(
+            "Chat {ChatId}: TX cipher {Bytes} bytes → {Endpoint}",
+            _chat.Id, cipherPayload.Length, FormatTransportAddress(destination));
         await message.SendAsync(new TransportReceiveMessage(cipherPayload, destination), destination,
             cancellationToken).ConfigureAwait(false);
+        if (destination.Kind is not (TransportKind.Udp or TransportKind.Bluetooth or TransportKind.MessengerServer))
+            TryRememberAdditionalPeer(destination);
     }
 
     private ITransport? ResolveOutbound(TransportAddress destination)
     {
         return destination.Kind switch
         {
-            TransportKind.Udp when IsTransportEnabled(TransportKind.Udp) => _runtime.DataUdp,
+            TransportKind.Udp when IsUdpOutboundReady() => _runtime.DataUdp,
             TransportKind.Bluetooth when IsTransportEnabled(TransportKind.Bluetooth) => BluetoothTransport,
+            _ when IsTransportEnabled(destination.Kind) =>
+                _runtime.AdditionalTransports?.ResolveOutbound(destination),
             _ => null
         };
     }
@@ -1984,14 +3328,15 @@ public sealed class ChatP2PSession : IAsyncDisposable
     private async Task ProcessHandshakePacketAsync(ReadOnlyMemory<byte> body, TransportAddress remoteAddress,
         CancellationToken cancellationToken)
     {
-        if (body.Length != 128)
+        if (body.Length != P2PHandshake.HandshakePacketBytes)
         {
             _logger.LogWarning(
-                "Chat {ChatId}: ignored RSA handshake from {Remote}, invalid body length {Length}",
+                "Chat {ChatId}: ignored identity handshake from {Remote}, invalid body length {Length}",
                 _chat.Id, FormatTransportAddress(remoteAddress), body.Length);
             return;
         }
 
+        PreferEndpoint(remoteAddress);
         await HandleResponderHandshakeAsync(body.ToArray(), cancellationToken).ConfigureAwait(false);
     }
 
@@ -2006,7 +3351,8 @@ public sealed class ChatP2PSession : IAsyncDisposable
             return;
         }
 
-        if (body.Length != 1 + CompressedNetworkId.WireLength)
+        // Body is payload after the 0x04 marker (see DataPortMultiplexer Slice(1)).
+        if (body.Length != CompressedNetworkId.WireLength)
         {
             _logger.LogWarning(
                 "Chat {ChatId}: ignored session setup request from {Remote}, invalid body length {Length}",
@@ -2014,7 +3360,7 @@ public sealed class ChatP2PSession : IAsyncDisposable
             return;
         }
 
-        var peerId = CompressedNetworkId.FromWireBytes(body.Span.Slice(1, CompressedNetworkId.WireLength));
+        var peerId = CompressedNetworkId.FromWireBytes(body.Span);
         var expected = CompressedNetworkId.FromShortString(_chat.PeerNetworkIdShort.Trim());
         if (peerId != expected)
         {
@@ -2024,8 +3370,10 @@ public sealed class ChatP2PSession : IAsyncDisposable
             return;
         }
 
+        // Reply on the same path the nudge arrived on (e.g. LoRa when UDP is dead).
+        PreferEndpoint(remoteAddress);
         _logger.LogInformation(
-            "Chat {ChatId}: accepted session setup request from {Remote}, sending RSA handshake",
+            "Chat {ChatId}: accepted session setup request from {Remote}, sending identity handshake",
             _chat.Id, FormatTransportAddress(remoteAddress));
         await EnsureLeaderCryptoSessionCoreAsync(cancellationToken, true)
             .ConfigureAwait(false);
@@ -2035,11 +3383,11 @@ public sealed class ChatP2PSession : IAsyncDisposable
     {
         //в _peerAddress должен записываться адрес, который приходит в пакете с networkId
         var list = new List<TransportAddress>();
-        if (_peerAddress != null && IsTransportEnabled(_peerAddress.Kind))
+        if (_peerAddress != null && IsOutboundTransportReady(_peerAddress.Kind))
             list.Add(_peerAddress);
         foreach (var ep in _peerEndpoints)
         {
-            if (!IsTransportEnabled(ep.Kind))
+            if (!IsOutboundTransportReady(ep.Kind))
                 continue;
             if (list.Any(x => x.Kind == ep.Kind && x.Data.AsSpan().SequenceEqual(ep.Data)))
                 continue;
@@ -2058,12 +3406,16 @@ public sealed class ChatP2PSession : IAsyncDisposable
     }
 
     /// <summary>
-    ///     Инициатор: ACK → ждём OK; без ответа — пауза 5 с ± 2 с (равномерно), сброс крипты, инвайт, handshake, снова.
-    ///     Ответчик на ACK шлёт OK. Не пишется в БД. Один активный цикл на сессию.
+    ///     Leader: send test_send → wait for matching test_response_for_&lt;hash&gt;;
+    ///     on timeout — pause 5 s ± 2 s, reset crypto, invite, handshake, retry.
+    ///     Follower replies to test_send with test_response. Not stored in chat history.
     /// </summary>
     private async Task TryConfirmCryptoSessionAsync(CancellationToken cancellationToken)
     {
         if (_cryptoProbeRoundTripOk)
+            return;
+        // Hard gate: followers must never enter the test_send / renegotiation retry loop.
+        if (!CryptoSessionLeadership.ShouldDriveSessionVerification(IsCryptoSessionLeader()))
             return;
 
         if (!await _cryptoProbeLoopLock.WaitAsync(0, cancellationToken).ConfigureAwait(false))
@@ -2071,13 +3423,16 @@ public sealed class ChatP2PSession : IAsyncDisposable
 
         try
         {
-            if (!_handshakeWeInitiated)
+            if (!_handshakeWeInitiated || !IsCryptoSessionLeader())
                 return;
 
+            SetHandshakeStatus(ChatHandshakeStatus.InProgress);
             _logger.LogInformation(
                 "Chat {ChatId}: starting crypto probe round-trip confirmation (role={Role})",
                 _chat.Id, SessionRoleLabel());
             var okWait = TimeSpan.FromSeconds(60);
+            var softProbeRetries = 0;
+            const int maxSoftProbeRetries = 2;
 
             while (!cancellationToken.IsCancellationRequested && !_cryptoProbeRoundTripOk)
             {
@@ -2087,16 +3442,17 @@ public sealed class ChatP2PSession : IAsyncDisposable
                     ms = _messenger;
                 }
 
-                var canProbe = ms != null && _handshakeWeInitiated;
+                var canProbe = ms != null && _handshakeWeInitiated && IsCryptoSessionLeader();
                 if (canProbe)
                 {
-                    var my = _user.NetworkIdShort.Trim();
-                    var peer = _chat.PeerNetworkIdShort.Trim();
-                    var ackWire = ChatWireCodec.EncodeText(SessionCryptoProbe.FormatAck(my, peer));
+                    var testWire = SessionCryptoProbe.CreateSendWire(out var challenge);
+                    SessionCryptoProbe.EnsureEncryptedSizeWithinBudget(testWire);
+                    var sendKey = SessionCryptoProbe.ChallengeToKey(challenge);
 
                     TaskCompletionSource<bool> tcs;
                     lock (_sync)
                     {
+                        _outstandingTestSendHash = sendKey;
                         _cryptoProbeOkAwaiter?.TrySetCanceled();
                         _cryptoProbeOkAwaiter = tcs =
                             new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2104,17 +3460,21 @@ public sealed class ChatP2PSession : IAsyncDisposable
 
                     try
                     {
-                        _logger.LogDebug("Chat {ChatId}: sending crypto probe ACK", _chat.Id);
-                        await SendEncryptedProbeWireAsync(ackWire, cancellationToken).ConfigureAwait(false);
+                        _logger.LogInformation(
+                            "Chat {ChatId}: sending compact crypto probe test_send challenge={Hash} wire={WireBytes}b enc≤{MaxEnc}b",
+                            _chat.Id, sendKey, testWire.Length, SessionCryptoProbe.MaxEncryptedBytes);
+                        await SendEncryptedProbeWireAsync(testWire, cancellationToken).ConfigureAwait(false);
                         await tcs.Task.WaitAsync(okWait, cancellationToken).ConfigureAwait(false);
-                        _cryptoProbeRoundTripOk = true;
-                        _logger.LogInformation("Chat {ChatId}: crypto probe round-trip confirmed", _chat.Id);
+                        MarkCryptoSessionEstablished(cancellationToken);
+                        _logger.LogInformation(
+                            "Chat {ChatId}: crypto probe round-trip confirmed (test_response for {Hash})",
+                            _chat.Id, sendKey);
                         return;
                     }
                     catch (TimeoutException)
                     {
                         _logger.LogWarning(
-                            "Chat {ChatId}: crypto probe OK not received within {TimeoutSeconds}s",
+                            "Chat {ChatId}: crypto probe test_response not received within {TimeoutSeconds}s",
                             _chat.Id, okWait.TotalSeconds);
                     }
                     catch (OperationCanceledException)
@@ -2132,6 +3492,8 @@ public sealed class ChatP2PSession : IAsyncDisposable
                         {
                             if (ReferenceEquals(_cryptoProbeOkAwaiter, tcs))
                                 _cryptoProbeOkAwaiter = null;
+                            if (string.Equals(_outstandingTestSendHash, sendKey, StringComparison.OrdinalIgnoreCase))
+                                _outstandingTestSendHash = null;
                         }
                     }
                 }
@@ -2147,8 +3509,54 @@ public sealed class ChatP2PSession : IAsyncDisposable
 
                 try
                 {
+                    // LoRa/host: probe ACK is often lost to duty-cycle/chunking. Keep AES keys and re-TX 0x01
+                    // instead of wiping a session the follower may already be using to encrypt chat.
+                    byte[]? softResend = null;
+                    lock (_sync)
+                    {
+                        if (softProbeRetries < maxSoftProbeRetries
+                            && _runtime.AdditionalTransports != null
+                            && TryGetCryptoSession(out _)
+                            && _messenger != null
+                            && _lastLeaderHandshakeFrame is { Length: > 0 } frame)
+                        {
+                            softResend = frame;
+                        }
+                    }
+
+                    if (softResend != null)
+                    {
+                        softProbeRetries++;
+                        _logger.LogInformation(
+                            "Chat {ChatId}: crypto probe soft retry {Attempt}/{Max} — resend cached 0x01 without resetting keys",
+                            _chat.Id, softProbeRetries, maxSoftProbeRetries);
+                        _lastLeaderHandshakeSentUtc = DateTimeOffset.UtcNow;
+                        await SendRouteRawAsync(softResend, cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    // Probe ACKs are often lost on LoRa while chat ACKs still succeed — keep AES.
+                    if (HasFreshEncryptedPathProof()
+                        && TryGetCryptoSession(out _)
+                        && _messenger != null
+                        && _lastLeaderHandshakeFrame is { Length: > 0 } keepFrame)
+                    {
+                        _logger.LogInformation(
+                            "Chat {ChatId}: crypto probe hard reset skipped — fresh encrypted path proof; soft-resending 0x01",
+                            _chat.Id);
+                        _lastLeaderHandshakeSentUtc = DateTimeOffset.UtcNow;
+                        await SendRouteRawAsync(keepFrame, cancellationToken).ConfigureAwait(false);
+                        softProbeRetries = 0;
+                        continue;
+                    }
+
+                    softProbeRetries = 0;
+
                     await ResetCryptoStateAsync(cancellationToken).ConfigureAwait(false);
-                    await SendChatInviteWithRetryAsync(cancellationToken).ConfigureAwait(false);
+                    if (_deliveryPath != ChatDeliveryPath.Server)
+                        await SendChatInviteWithRetryAsync(cancellationToken).ConfigureAwait(false);
+                    else
+                        await TryServerFallbackAsync(cancellationToken).ConfigureAwait(false);
                     await EnsureSessionAsInitiatorAsync(cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception ex)
@@ -2189,60 +3597,136 @@ public sealed class ChatP2PSession : IAsyncDisposable
         await m.SendBinaryAsync(wire, _peerAddress!, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task SendCryptoProbeOkAsync(CancellationToken cancellationToken)
+    private async Task SendCryptoProbeTestResponseAsync(ReadOnlyMemory<byte> challenge, CancellationToken cancellationToken)
     {
         try
         {
             var m = _messenger;
             if (m == null)
                 return;
-            var my = _user.NetworkIdShort.Trim();
-            var peer = _chat.PeerNetworkIdShort.Trim();
-            var wire = ChatWireCodec.EncodeText(SessionCryptoProbe.FormatOk(my, peer));
+            var wire = SessionCryptoProbe.CreateResponseWire(challenge.Span);
+            SessionCryptoProbe.EnsureEncryptedSizeWithinBudget(wire);
+            _logger.LogInformation(
+                "Chat {ChatId}: sending compact crypto probe test_response challenge={Hash} wire={WireBytes}b",
+                _chat.Id, SessionCryptoProbe.ChallengeToKey(challenge.Span), wire.Length);
             await SendEncryptedProbeWireAsync(wire, cancellationToken).ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex)
         {
-            // ignore
+            _logger.LogWarning(ex, "Chat {ChatId}: crypto probe test_response send failed", _chat.Id);
         }
     }
 
-    private bool TryHandleSessionCryptoProbeText(string text, CancellationToken cancellationToken)
+    private bool TryHandleSessionCryptoProbeBinary(ChatWireSessionProbe probe, CancellationToken cancellationToken)
     {
-        if (!SessionCryptoProbe.TryParse(text, out var kind, out var src, out var tgt))
-            return false;
-        var my = _user.NetworkIdShort.Trim();
-        var peer = _chat.PeerNetworkIdShort.Trim();
-        if (!string.Equals(tgt, my, StringComparison.OrdinalIgnoreCase))
-            return false;
-        if (!string.Equals(src, peer, StringComparison.OrdinalIgnoreCase))
+        if (!SessionCryptoProbe.TryParseBinary(probe, out var kind, out var challenge))
             return false;
 
         bool weInitiated;
+        string? outstandingKey;
         lock (_sync)
         {
             weInitiated = _handshakeWeInitiated;
+            outstandingKey = _outstandingTestSendHash;
         }
 
-        if (kind == SessionCryptoProbeKind.Ack)
+        var key = SessionCryptoProbe.ChallengeToKey(challenge);
+        if (kind == SessionCryptoProbeKind.TestSend)
         {
             if (weInitiated)
-                return false;
-            _logger.LogInformation("Chat {ChatId}: received crypto probe ACK, sending OK", _chat.Id);
-            _ = SendCryptoProbeOkAsync(cancellationToken);
+                return true;
+            _logger.LogInformation(
+                "Chat {ChatId}: received compact crypto probe test_send challenge={Hash}, sending test_response",
+                _chat.Id, key);
+            _ = SendCryptoProbeTestResponseAsync(challenge, cancellationToken);
+            MarkCryptoSessionEstablished(cancellationToken);
             return true;
         }
 
-        if (kind == SessionCryptoProbeKind.Ok)
+        if (kind == SessionCryptoProbeKind.TestResponse)
         {
             if (!weInitiated)
-                return false;
-            _logger.LogInformation("Chat {ChatId}: received crypto probe OK", _chat.Id);
+                return true;
+            if (string.IsNullOrEmpty(outstandingKey) ||
+                !string.Equals(key, outstandingKey, StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogWarning(
+                    "Chat {ChatId}: crypto probe test_response challenge mismatch (got={Got}, expected={Expected})",
+                    _chat.Id, key, outstandingKey ?? "(none)");
+                return true;
+            }
+
+            _logger.LogInformation(
+                "Chat {ChatId}: received matching compact crypto probe test_response challenge={Hash}",
+                _chat.Id, key);
             TaskCompletionSource<bool>? w;
             lock (_sync)
             {
                 w = _cryptoProbeOkAwaiter;
                 _cryptoProbeOkAwaiter = null;
+                _outstandingTestSendHash = null;
+            }
+
+            w?.TrySetResult(true);
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool TryHandleSessionCryptoProbeText(string text, CancellationToken cancellationToken)
+    {
+        // Legacy text probes from older peers (large on LoRa; we no longer send these).
+        if (!SessionCryptoProbe.TryParse(text, out var message))
+            return false;
+        var my = _user.NetworkIdShort.Trim();
+        var peer = _chat.PeerNetworkIdShort.Trim();
+        if (!string.Equals(message.TargetNetworkId, my, StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (!string.Equals(message.SourceNetworkId, peer, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        bool weInitiated;
+        string? outstandingHash;
+        lock (_sync)
+        {
+            weInitiated = _handshakeWeInitiated;
+            outstandingHash = _outstandingTestSendHash;
+        }
+
+        if (message.Kind == SessionCryptoProbeKind.TestSend)
+        {
+            if (weInitiated)
+                return true;
+            _logger.LogInformation(
+                "Chat {ChatId}: received legacy text crypto probe test_send; ignoring oversized reply path",
+                _chat.Id);
+            // Do not reply with another large text probe. Mark local path proven; leader should
+            // re-probe with the compact binary format once it upgrades / retries.
+            MarkCryptoSessionEstablished(cancellationToken);
+            return true;
+        }
+
+        if (message.Kind == SessionCryptoProbeKind.TestResponse)
+        {
+            if (!weInitiated)
+                return true;
+            var referenced = message.ReferencedTestSendHash ?? "";
+            if (string.IsNullOrEmpty(outstandingHash) ||
+                !string.Equals(referenced, outstandingHash, StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogWarning(
+                    "Chat {ChatId}: legacy crypto probe test_response hash mismatch (got={Got}, expected={Expected})",
+                    _chat.Id, referenced, outstandingHash ?? "(none)");
+                return true;
+            }
+
+            TaskCompletionSource<bool>? w;
+            lock (_sync)
+            {
+                w = _cryptoProbeOkAwaiter;
+                _cryptoProbeOkAwaiter = null;
+                _outstandingTestSendHash = null;
             }
 
             w?.TrySetResult(true);
@@ -2266,70 +3750,170 @@ public sealed class ChatP2PSession : IAsyncDisposable
     }
 
     /// <summary>
+    ///     Follower: send 0x04 a few times while waiting for the leader's 0x01.
+    ///     LoRa is lossy; a single nudge at start is often not enough.
+    /// </summary>
+    private async Task NudgeLeaderSessionSetupAsync(CancellationToken cancellationToken)
+    {
+        // Immediate + 2s + 5s + 12s ≈ four attempts over ~20s.
+        int[] delaysMs = [0, 2000, 5000, 12000];
+        for (var i = 0; i < delaysMs.Length; i++)
+        {
+            if (cancellationToken.IsCancellationRequested)
+                return;
+            if (IsFollowerCryptoReady())
+                return;
+
+            if (delaysMs[i] > 0)
+            {
+                try
+                {
+                    await Task.Delay(delaysMs[i], cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+            }
+
+            if (IsFollowerCryptoReady())
+                return;
+
+            // Refresh mesh endpoints before each nudge — directory may learn the peer mid-flight.
+            MergeAdditionalTransportPeerAddresses();
+            PreferAdditionalTransportEndpoint();
+
+            try
+            {
+                await SendSessionSetupRequestPacketAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Chat {ChatId}: follower 0x04 nudge {Attempt} failed", _chat.Id, i + 1);
+            }
+        }
+    }
+
+    /// <summary>
     ///     Leader crypto setup: holds <see cref="_sessionSetup" /> only for local state mutation.
     ///     Handshake bytes are sent after release so inbound 0x01/0x04/cipher are not starved.
     /// </summary>
-    /// <param name="forceSendHandshake">Ответ на 0x04 от follower — всегда шлём 0x01, даже если сессия в кэше.</param>
+    /// <param name="forceSendHandshake">Ответ на 0x04 от follower — шлём 0x01; при уже живой сессии — тот же пакет, без ротации ключей.</param>
     private async Task EnsureLeaderCryptoSessionCoreAsync(CancellationToken cancellationToken,
         bool forceSendHandshake = false)
     {
         byte[]? packetToSend = null;
         MessengerService? msToStart = null;
+        var resendCachedOnly = false;
 
         await _sessionSetup.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (!forceSendHandshake)
-                lock (_sync)
-                {
-                    if (TryGetCryptoSession(out _) && _messenger != null)
-                    {
-                        _logger.LogDebug("Chat {ChatId}: leader crypto session already active, skip handshake",
-                            _chat.Id);
-                        return;
-                    }
-                }
-
-            if (_peerPublicKey == null)
-            {
-                _logger.LogWarning("Chat {ChatId}: cannot send leader handshake — peer public key missing",
-                    _chat.Id);
-                return;
-            }
-
-            _logger.LogInformation(
-                "Chat {ChatId}: leader sending RSA handshake (0x01), crypto role={Role}, BLE role={BleRole}, force={ForceSendHandshake}",
-                _chat.Id, SessionRoleLabel(), BleSessionRoleLabel() ?? "n/a", forceSendHandshake);
-            var hs = P2PCrypto.CreateHandshakeInitiation(_peerPublicKey);
-            var packet = new byte[129];
-            packet[0] = FrameHandshake;
-            Buffer.BlockCopy(hs.HandshakePacket, 0, packet, 1, hs.HandshakePacket.Length);
-
             lock (_sync)
             {
-                if (!forceSendHandshake && TryGetCryptoSession(out _) && _messenger != null)
-                    return;
-
-                if (forceSendHandshake)
-                    ClearCryptoSession();
-
-                _ = _cryptoSessionCache.GetSession(_chat.Id, () => hs.Session);
-                _logger.LogInformation("Chat {ChatId}: leader crypto session created in cache (role={Role})",
-                    _chat.Id,
-                    SessionRoleLabel());
-                if (_messenger == null)
+                var ready = TryGetCryptoSession(out _) && _messenger != null;
+                if (!forceSendHandshake && ready)
                 {
-                    _messenger =
-                        new MessengerService(SendCipherAsync, WaitForCryptoSessionAsync, CreateMessengerOptions(),
-                            OnDecryptFailureAsync);
-                    _messenger.GotData += OnMessengerGotData;
-                    msToStart = _messenger;
+                    _logger.LogDebug("Chat {ChatId}: leader crypto session already active, skip handshake",
+                        _chat.Id);
+                    return;
                 }
 
-                _handshakeWeInitiated = true;
+                // Duplicate 0x04 on LoRa: keep AES keys the follower already accepted; only re-TX the same 0x01.
+                if (forceSendHandshake && ready && _lastLeaderHandshakeFrame is { Length: > 0 } cached)
+                {
+                    var since = DateTimeOffset.UtcNow - _lastLeaderHandshakeSentUtc;
+                    if (since < LeaderHandshakeResendMinInterval)
+                    {
+                        _logger.LogDebug(
+                            "Chat {ChatId}: suppressing duplicate 0x01 resend (cooldown {Elapsed:F1}s < {Min:F0}s)",
+                            _chat.Id, since.TotalSeconds, LeaderHandshakeResendMinInterval.TotalSeconds);
+                        return;
+                    }
+
+                    packetToSend = cached;
+                    resendCachedOnly = true;
+                    _logger.LogInformation(
+                        "Chat {ChatId}: leader re-sending cached identity handshake (0x01) without rotating keys, role={Role}",
+                        _chat.Id, SessionRoleLabel());
+                }
             }
 
-            packetToSend = packet;
+            if (!resendCachedOnly)
+            {
+                if (_peerPublicKey == null)
+                {
+                    _logger.LogWarning("Chat {ChatId}: cannot send leader handshake — peer public key missing",
+                        _chat.Id);
+                    return;
+                }
+
+                var hs = P2PCrypto.CreateHandshakeInitiation(_peerPublicKey);
+                var packet = new byte[1 + P2PHandshake.HandshakePacketBytes];
+                packet[0] = FrameHandshake;
+                Buffer.BlockCopy(hs.HandshakePacket, 0, packet, 1, hs.HandshakePacket.Length);
+
+                lock (_sync)
+                {
+                    var ready = TryGetCryptoSession(out _) && _messenger != null;
+                    if (!forceSendHandshake && ready)
+                        return;
+
+                    // Race: session became ready with a cached frame while we built a new initiation — prefer cache.
+                    if (forceSendHandshake && ready && _lastLeaderHandshakeFrame is { Length: > 0 } cached)
+                    {
+                        packetToSend = cached;
+                    }
+                    else
+                    {
+                        // A live session is never replaced here. New keys are installed only when
+                        // the cache is empty (first handshake, or after the probe failed and reset).
+                        if (TryGetCryptoSession(out _))
+                        {
+                            _logger.LogInformation(
+                                "Chat {ChatId}: leader keeps existing crypto session; handshake not rotated (role={Role})",
+                                _chat.Id, SessionRoleLabel());
+                            if (_messenger == null)
+                            {
+                                _messenger = new MessengerService(
+                                    SendCipherAsync, WaitForCryptoSessionAsync, CreateMessengerOptions(),
+                                    OnDecryptFailureAsync);
+                                _messenger.GotData += OnMessengerGotData;
+                                msToStart = _messenger;
+                            }
+                        }
+                        else
+                        {
+                            _logger.LogInformation(
+                                "Chat {ChatId}: leader sending identity handshake (0x01), crypto role={Role}, BLE role={BleRole}, force={ForceSendHandshake}",
+                                _chat.Id, SessionRoleLabel(), BleSessionRoleLabel() ?? "n/a", forceSendHandshake);
+                            _ = _cryptoSessionCache.GetSession(_chat.Id, () => hs.Session);
+                            _lastLeaderHandshakeFrame = packet;
+                            _logger.LogInformation(
+                                "Chat {ChatId}: leader crypto session created in cache (role={Role})",
+                                _chat.Id,
+                                SessionRoleLabel());
+                            // Same encryption/strength log as follower handshake and Established.
+                            LogSessionEncryptionType("leader crypto session created from identity handshake");
+                            if (_messenger == null)
+                            {
+                                _messenger =
+                                    new MessengerService(SendCipherAsync, WaitForCryptoSessionAsync, CreateMessengerOptions(),
+                                        OnDecryptFailureAsync);
+                                _messenger.GotData += OnMessengerGotData;
+                                msToStart = _messenger;
+                            }
+
+                            _handshakeWeInitiated = true;
+                            packetToSend = packet;
+                        }
+                    }
+                }
+            }
         }
         finally
         {
@@ -2337,13 +3921,21 @@ public sealed class ChatP2PSession : IAsyncDisposable
         }
 
         if (packetToSend != null)
+        {
+            _lastLeaderHandshakeSentUtc = DateTimeOffset.UtcNow;
             await SendRouteRawAsync(packetToSend, cancellationToken).ConfigureAwait(false);
+        }
 
         if (msToStart != null)
         {
             await msToStart.StartAsync(cancellationToken).ConfigureAwait(false);
             _logger.LogInformation("Chat {ChatId}: messenger started (crypto role={Role}, BLE role={BleRole})",
                 _chat.Id, SessionRoleLabel(), BleSessionRoleLabel() ?? "n/a");
+            TryFlushPendingInboundCipher();
+        }
+        else if (packetToSend != null)
+        {
+            TryFlushPendingInboundCipher();
         }
     }
 
@@ -2411,7 +4003,7 @@ public sealed class ChatP2PSession : IAsyncDisposable
         //
         // try
         // {
-        //     _logger.LogDebug("Chat {ChatId}: follower waiting for RSA handshake (timeout 60s)", _chat.Id);
+        //     _logger.LogDebug("Chat {ChatId}: follower waiting for identity handshake (timeout 60s)", _chat.Id);
         //     await waitHandshake.Task.WaitAsync(TimeSpan.FromSeconds(60), cancellationToken).ConfigureAwait(false);
         //     _logger.LogInformation("Chat {ChatId}: follower session setup completed", _chat.Id);
         // }
@@ -2449,17 +4041,26 @@ public sealed class ChatP2PSession : IAsyncDisposable
         _logger.LogInformation(
             "Chat {ChatId}: messenger started (crypto role={Role}, BLE role={BleRole}) from cached crypto session",
             _chat.Id, SessionRoleLabel(), BleSessionRoleLabel() ?? "n/a");
+        TryFlushPendingInboundCipher();
     }
 
     private MessengerOptions CreateMessengerOptions()
     {
-        return new MessengerOptions { MaxBinaryMessageBytes = _media.MaxMessengerBinaryBytes };
+        var ack = (_routingSettings?.LinkTechnology ?? LinkTechnologyPreset.Unlimited).GetMessageAckTimeout();
+        // Host transports (LoRa) need a much longer ACK window than LAN UDP.
+        if (_runtime.AdditionalTransports != null)
+            ack = TimeSpan.FromSeconds(Math.Max(ack.TotalSeconds, 60));
+        return new MessengerOptions
+        {
+            MaxBinaryMessageBytes = _media.MaxMessengerBinaryBytes,
+            DeliveryAckTimeout = ack
+        };
     }
 
     private async Task HandleResponderHandshakeAsync(byte[] handshakePacket, CancellationToken cancellationToken)
     {
         _logger.LogInformation(
-            "Chat {ChatId}: processing RSA handshake packet (crypto role={Role}, BLE role={BleRole})",
+            "Chat {ChatId}: processing identity handshake packet (crypto role={Role}, BLE role={BleRole})",
             _chat.Id, SessionRoleLabel(), BleSessionRoleLabel() ?? "n/a");
 
         MessengerService? created = null;
@@ -2468,19 +4069,33 @@ public sealed class ChatP2PSession : IAsyncDisposable
         {
             if (IsCryptoSessionLeader())
             {
-                _logger.LogDebug("Chat {ChatId}: ignored RSA handshake on leader side", _chat.Id);
+                _logger.LogDebug("Chat {ChatId}: ignored identity handshake on leader side", _chat.Id);
                 return;
             }
 
             lock (_sync)
             {
+                // Identical 0x01 resend (leader keeps keys): do not rebuild session / reset messenger counters.
+                if (_lastAcceptedHandshakePayload != null
+                    && handshakePacket.AsSpan().SequenceEqual(_lastAcceptedHandshakePayload)
+                    && IsFollowerCryptoReadyCore())
+                {
+                    _logger.LogDebug(
+                        "Chat {ChatId}: ignoring identical identity handshake resend; follower already ready",
+                        _chat.Id);
+                    SignalFollowerHandshakeSuccess();
+                    return;
+                }
+
                 ClearCryptoSession();
                 var localPrivate = _auth.GetCurrentPrivateKey();
                 _ = _cryptoSessionCache.GetSession(_chat.Id,
                     () => P2PCrypto.CreateSession(localPrivate, handshakePacket));
+                _lastAcceptedHandshakePayload = handshakePacket.ToArray();
                 _logger.LogInformation(
                     "Chat {ChatId}: crypto session created from handshake (role={Role})",
                     _chat.Id, SessionRoleLabel());
+                LogSessionEncryptionType("crypto session created from identity handshake");
 
                 _handshakeWeInitiated = false;
                 if (_messenger == null)
@@ -2506,6 +4121,8 @@ public sealed class ChatP2PSession : IAsyncDisposable
             _logger.LogInformation("Chat {ChatId}: messenger started (crypto role={Role}, BLE role={BleRole})",
                 _chat.Id, SessionRoleLabel(), BleSessionRoleLabel() ?? "n/a");
         }
+
+        TryFlushPendingInboundCipher();
     }
 
     public async ValueTask StopAsync(CancellationToken cancellationToken = default)
@@ -2535,6 +4152,7 @@ public sealed class ChatP2PSession : IAsyncDisposable
             CancelFollowerHandshakeWait();
             _handshakeWeInitiated = false;
             _cryptoProbeRoundTripOk = false;
+            _userInfoSharedAfterEstablish = false;
         }
 
         _messenger = null;
@@ -2542,13 +4160,542 @@ public sealed class ChatP2PSession : IAsyncDisposable
         LogSessionRoleContext("P2P session stopped");
     }
 
-    private bool IsTransportEnabled(TransportKind kind)
+    private bool IsTransportEnabled(byte kind)
     {
         return kind switch
         {
             TransportKind.Udp => _routingSettings?.EnableUdpTransport ?? true,
             TransportKind.Bluetooth => _routingSettings?.EnableBluetoothTransport ?? true,
-            _ => false
+            _ => _runtime.AdditionalTransports?.IsEnabled(kind) ?? false
         };
+    }
+
+    private bool IsUdpOutboundReady() =>
+        IsTransportEnabled(TransportKind.Udp) && !_udpOutboundUnavailable && _runtime.DataUdp != null;
+
+    private bool IsOutboundTransportReady(byte kind) =>
+        kind == TransportKind.Udp ? IsUdpOutboundReady() : IsTransportEnabled(kind);
+
+    private bool IsUdpConnectionUnavailable() =>
+        _udpOutboundUnavailable || !_runtime.IsUdpTransportEstablished;
+
+    private static bool IsUdpUnavailableError(Exception ex)
+    {
+        for (var current = ex; current != null; current = current.InnerException)
+        {
+            if (current is SocketException)
+                return true;
+            if (current.Message.Contains("UDP", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    ///     SHO-10 / TRL-30 workaround. UDP did not come up: try BLE and host transports (e.g. LoRa)
+    ///     when enabled and the peer is reachable there, and independently pin the chat to an available
+    ///     messenger server that lists this subscriber. Send prefers that server (existing server-first
+    ///     delivery); receive stays on the server long-poll. When both paths are up, server delivery still
+    ///     wins if the peer is registered there; BLE/LoRa remain the P2P paths.
+    /// </summary>
+    private async Task TryApplyUdpUnavailableWorkaroundAsync(CancellationToken cancellationToken, bool flushUnsent)
+    {
+        if (Interlocked.Exchange(ref _udpFallbackApplied, 1) == 1)
+            return;
+
+        _udpOutboundUnavailable = true;
+        if (AllowsAutomaticServerFallback(_deliveryPath))
+            await TryServerFallbackAsync(cancellationToken).ConfigureAwait(false);
+        await TryBleFallbackAsync(cancellationToken).ConfigureAwait(false);
+        await TryAdditionalTransportFallbackAsync(cancellationToken).ConfigureAwait(false);
+        if (flushUnsent)
+            await EnqueueLatestUnsentMessagesAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task TryAdditionalTransportFallbackAsync(CancellationToken cancellationToken)
+    {
+        MergeAdditionalTransportPeerAddresses();
+        if (!PreferAdditionalTransportEndpoint())
+        {
+            _logger.LogInformation(
+                "Chat {ChatId}: host-transport fallback skipped (no enabled LoRa/mesh endpoint for peer)",
+                _chat.Id);
+            return;
+        }
+
+        _logger.LogInformation(
+            "Chat {ChatId}: UDP unavailable, preferring host transport {Endpoint} for session setup",
+            _chat.Id, FormatTransportAddress(_peerAddress!));
+
+        if (!IsCryptoSessionLeader())
+            return;
+
+        try
+        {
+            await SendChatInviteAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Chat {ChatId}: host-transport invite during UDP fallback failed", _chat.Id);
+        }
+    }
+
+    /// <summary>
+    ///     Pull MeshDirectory / host-transport addresses for this peer into the live route so session
+    ///     setup can leave on LoRa even before chat-row endpoint sync lands.
+    ///     Also drops stale Meshtastic MeshIds that no longer belong to this peer NetworkId.
+    /// </summary>
+    private void MergeAdditionalTransportPeerAddresses()
+    {
+        var provider = _runtime.AdditionalTransports;
+        var peerShort = _chat.PeerNetworkIdShort?.Trim();
+        if (provider == null || string.IsNullOrWhiteSpace(peerShort))
+            return;
+
+        IReadOnlyList<TransportAddress> extras;
+        try
+        {
+            extras = provider.GetPeerAddresses(peerShort);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Chat {ChatId}: GetPeerAddresses failed", _chat.Id);
+            return;
+        }
+
+        // Prune host-transport endpoints that the directory no longer attributes to this NetworkId.
+        _peerEndpoints.RemoveAll(ep =>
+        {
+            if (ep.Kind is TransportKind.Udp or TransportKind.Bluetooth or TransportKind.MessengerServer)
+                return false;
+            if (!provider.IsEnabled(ep.Kind))
+                return false;
+            try
+            {
+                // Drop only when MeshId is confirmed owned by another NetworkId.
+                // Do not prune on temporary directory emptiness or a newer alternate MeshId —
+                // that wiped sticky LoRa routes and rejected inbound 0x01/0x02.
+                if (provider.TryResolvePeerNetworkId(ep, out var owner) &&
+                    !ChatRepository.PeerNetworkIdsEqual(owner, peerShort))
+                    return true;
+            }
+            catch
+            {
+                // keep endpoint if resolve throws
+            }
+
+            return false;
+        });
+
+        foreach (var ep in extras)
+        {
+            if (!IsTransportEnabled(ep.Kind))
+                continue;
+            if (_peerEndpoints.Any(x => x.Kind == ep.Kind && x.Data.AsSpan().SequenceEqual(ep.Data)))
+                continue;
+            _peerEndpoints.Add(ep);
+        }
+    }
+
+    private bool HasHostTransportEndpoint()
+    {
+        MergeAdditionalTransportPeerAddresses();
+        foreach (var ep in _peerEndpoints)
+        {
+            if (ep.Kind is TransportKind.Udp or TransportKind.Bluetooth or TransportKind.MessengerServer)
+                continue;
+            if (IsOutboundTransportReady(ep.Kind))
+                return true;
+        }
+
+        return IsPeerSeenOnHostTransport();
+    }
+
+    /// <returns>True when a non-UDP/BT host endpoint was promoted to primary.</returns>
+    private bool PreferAdditionalTransportEndpoint()
+    {
+        TransportAddress? preferred = null;
+        foreach (var ep in _peerEndpoints)
+        {
+            if (ep.Kind is TransportKind.Udp or TransportKind.Bluetooth or TransportKind.MessengerServer)
+                continue;
+            if (!IsOutboundTransportReady(ep.Kind))
+                continue;
+            preferred = ep;
+            break;
+        }
+
+        if (preferred == null)
+            return false;
+
+        PreferEndpoint(preferred);
+        return true;
+    }
+
+    private void PreferEndpoint(TransportAddress endpoint)
+    {
+        _peerAddress = endpoint;
+        _peerEndpoints.RemoveAll(ep =>
+            ep.Kind == endpoint.Kind && ep.Data.AsSpan().SequenceEqual(endpoint.Data));
+        _peerEndpoints.Insert(0, endpoint);
+        if (endpoint.Kind is not (TransportKind.Udp or TransportKind.Bluetooth or TransportKind.MessengerServer))
+            TryRememberAdditionalPeer(endpoint);
+    }
+
+    private async Task TryBleFallbackAsync(CancellationToken cancellationToken)
+    {
+        var peerHasMac = TryGetPeerBluetoothMac(out _);
+        if (!ShouldTryBleFallback(
+                IsTransportEnabled(TransportKind.Bluetooth),
+                BluetoothTransport != null,
+                peerHasMac))
+        {
+            _logger.LogInformation(
+                "Chat {ChatId}: BLE fallback skipped (enabled={Enabled}, transport={HasTransport}, peerMac={HasPeer})",
+                _chat.Id,
+                IsTransportEnabled(TransportKind.Bluetooth),
+                BluetoothTransport != null,
+                peerHasMac);
+            return;
+        }
+
+        PreferBleEndpoint();
+        _logger.LogInformation(
+            "Chat {ChatId}: UDP unavailable, switching invite to BLE {PeerMac}",
+            _chat.Id, FormatTransportAddress(_peerAddress!));
+        try
+        {
+            await SendChatInviteAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Chat {ChatId}: BLE invite during UDP fallback failed", _chat.Id);
+        }
+    }
+
+    private async Task<bool> TryServerFallbackAsync(CancellationToken cancellationToken)
+    {
+        var servers = _runtime.MessengerServers;
+        if (servers == null)
+        {
+            _logger.LogInformation("Chat {ChatId}: messenger-server fallback skipped (servers not configured)",
+                _chat.Id);
+            return false;
+        }
+
+        try
+        {
+            var bound = await servers.TrySwitchPeerToHostingServerAsync(_chat.PeerNetworkIdShort, cancellationToken)
+                .ConfigureAwait(false);
+            if (bound == null)
+            {
+                _logger.LogInformation(
+                    "Chat {ChatId}: no available messenger server hosts peer {PeerId}",
+                    _chat.Id, _chat.PeerNetworkIdShort);
+                return false;
+            }
+
+            _activeMessengerServerBaseUrl = bound.BaseUrl;
+            _logger.LogInformation(
+                "Chat {ChatId}: switched send/receive to messenger server {BaseUrl}",
+                _chat.Id, bound.BaseUrl);
+            LogSessionEncryptionType("messenger-server delivery path active");
+            RaiseActiveChannelChanged();
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Chat {ChatId}: messenger-server fallback failed", _chat.Id);
+            return false;
+        }
+    }
+
+    private void PreferBleEndpoint()
+    {
+        if (!TryGetPeerBluetoothMac(out var mac))
+            return;
+        PreferEndpoint(BluetoothTransportAddress.FromMac(mac));
+    }
+
+    private async Task EnqueueLatestUnsentMessagesAsync(CancellationToken cancellationToken, bool startWorker = true)
+    {
+        IReadOnlyList<ChatMessageEntity> page;
+        try
+        {
+            page = await _repo.ListMessagesPageDescAsync(_chat.Id, 0, 200, includePayloadBlob: false)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Chat {ChatId}: could not load unsent messages after UDP fallback", _chat.Id);
+            return;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var loRaOnly = IsLoRaOnlyOutboundPath();
+        var nowUtc = DateTime.UtcNow;
+        var latestIds = new List<int>(UdpFallbackLatestUnsentCount);
+        foreach (var row in page)
+        {
+            if (!row.Outgoing)
+                continue;
+            var status = (MessageDeliveryStatus)row.DeliveryStatus;
+            if (status is not (MessageDeliveryStatus.Pending or MessageDeliveryStatus.Failed))
+                continue;
+
+            if (loRaOnly &&
+                LoRaOutboundRetryPolicy.IsOlderThanAutoRetryWindow(row.SentUtcTicks, nowUtc) &&
+                !IsManualOutboundRetry(row.Id))
+            {
+                if (status == MessageDeliveryStatus.Pending)
+                    await MarkOutboundWaitingForManualRetryAsync(row.Id).ConfigureAwait(false);
+                continue;
+            }
+
+            latestIds.Add(row.Id);
+            if (latestIds.Count >= UdpFallbackLatestUnsentCount)
+                break;
+        }
+
+        if (latestIds.Count == 0)
+            return;
+
+        latestIds.Reverse();
+        foreach (var id in latestIds)
+        {
+            var row = page.First(r => r.Id == id);
+            if ((MessageDeliveryStatus)row.DeliveryStatus == MessageDeliveryStatus.Failed)
+            {
+                try
+                {
+                    await _repo.UpdateMessageDeliveryStatusAsync(id, MessageDeliveryStatus.Pending)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogDebug(ex, "Chat {ChatId}: could not requeue message {MessageId}", _chat.Id, id);
+                }
+            }
+
+            lock (_pendingSync)
+            {
+                if (!_pendingOutgoing.Contains(id))
+                    _pendingOutgoing.Add(id);
+            }
+        }
+
+        RaiseMessagesChanged();
+        HookPresenceForPendingFlush();
+        if (startWorker)
+            StartFlushPendingInBackground();
+    }
+
+    /// <summary>
+    ///     Manual server ↔ mesh switch for this chat. The choice is stored on the chat row and blocks the
+    ///     automatic UDP fallback until the user switches again. The AES session is kept across the
+    ///     switch; an invite is resent so the peer learns the new path. Keys change only when the
+    ///     crypto probe fails. A failed mesh connect is not rolled back.
+    /// </summary>
+    public async Task SwitchDeliveryPathAsync(ChatDeliveryPath path, CancellationToken cancellationToken = default)
+    {
+        if (path is not (ChatDeliveryPath.Server or ChatDeliveryPath.Mesh))
+            throw new ArgumentOutOfRangeException(nameof(path));
+
+        if (path == ChatDeliveryPath.Server)
+            await ForceServerPathAsync(cancellationToken).ConfigureAwait(false);
+        else
+            await ForceMeshPathAsync(cancellationToken).ConfigureAwait(false);
+
+        RaiseDeliveryPathChanged();
+    }
+
+    private async Task ForceServerPathAsync(CancellationToken cancellationToken)
+    {
+        _deliveryPath = ChatDeliveryPath.Server;
+        _udpFallbackApplied = 1;
+        _udpOutboundUnavailable = true;
+        await PersistDeliveryPathAsync().ConfigureAwait(false);
+        _logger.LogInformation(
+            "Chat {ChatId}: manual switch to messenger server; keeping crypto session until probe fails",
+            _chat.Id);
+
+        // TryServerFallbackAsync pins a hosting server and republishes ChatRequest (server invite).
+        var bound = await TryServerFallbackAsync(cancellationToken).ConfigureAwait(false);
+        if (bound)
+        {
+            try
+            {
+                if (IsCryptoSessionLeader())
+                {
+                    await EnsureSessionAsInitiatorAsync(cancellationToken).ConfigureAwait(false);
+                    _ = TryConfirmCryptoSessionAsync(cancellationToken);
+                }
+                else
+                {
+                    // ChatRequest from TryServerFallback notifies the leader; follower waits.
+                    SetHandshakeStatus(ChatHandshakeStatus.InProgress);
+                    try
+                    {
+                        await SendSessionSetupRequestPacketAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogDebug(ex, "Chat {ChatId}: follower 0x04 after server-path switch failed",
+                            _chat.Id);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Chat {ChatId}: server-path session renegotiation failed", _chat.Id);
+            }
+        }
+
+        await EnqueueLatestUnsentMessagesAsync(cancellationToken).ConfigureAwait(false);
+        if (!bound)
+            throw new InvalidOperationException("Абонент не найден на доступных messenger-серверах.");
+    }
+
+    private async Task ForceMeshPathAsync(CancellationToken cancellationToken)
+    {
+        _deliveryPath = ChatDeliveryPath.Mesh;
+        _udpFallbackApplied = 1;
+        _udpOutboundUnavailable = false;
+        _activeMessengerServerBaseUrl = null;
+        _runtime.MessengerServers?.ClearPreferredServer(_chat.PeerNetworkIdShort);
+        await PersistDeliveryPathAsync().ConfigureAwait(false);
+        RebuildRouteFromChat();
+        RaiseActiveChannelChanged();
+        MergeAdditionalTransportPeerAddresses();
+        PreferAdditionalTransportEndpoint();
+        _logger.LogInformation(
+            "Chat {ChatId}: manual switch to mesh (UDP/BLE/LoRa); keeping crypto session until probe fails",
+            _chat.Id);
+
+        Exception? connectError = null;
+        try
+        {
+            // Notify peer of path change; only leader drives handshake + test_send loop.
+            await SendChatInviteWithRetryAsync(cancellationToken).ConfigureAwait(false);
+            if (IsCryptoSessionLeader())
+            {
+                await EnsureSessionAsInitiatorAsync(cancellationToken).ConfigureAwait(false);
+                _ = TryConfirmCryptoSessionAsync(cancellationToken);
+            }
+            else
+            {
+                SetHandshakeStatus(ChatHandshakeStatus.InProgress);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Chat {ChatId}: mesh connect failed; delivery path stays mesh", _chat.Id);
+            connectError = ex;
+        }
+
+        await EnqueueLatestUnsentMessagesAsync(cancellationToken).ConfigureAwait(false);
+        if (connectError != null)
+            throw connectError;
+    }
+
+    private async Task PersistDeliveryPathAsync()
+    {
+        _chat.DeliveryPath = (int)_deliveryPath;
+        await _repo.UpdateChatDeliveryPathAsync(_chat.Id, _chat.DeliveryPath).ConfigureAwait(false);
+    }
+
+    private void AdoptStoredDeliveryPath()
+    {
+        _deliveryPath = _chat.DeliveryPath switch
+        {
+            (int)ChatDeliveryPath.Server => ChatDeliveryPath.Server,
+            (int)ChatDeliveryPath.Mesh => ChatDeliveryPath.Mesh,
+            _ => ChatDeliveryPath.Auto
+        };
+    }
+
+    private void RaiseDeliveryPathChanged()
+    {
+        if (_uiSynchronizationContext != null)
+            _uiSynchronizationContext.Post(_ => DeliveryPathChanged?.Invoke(this, EventArgs.Empty), null);
+        else
+            DeliveryPathChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void RaiseActiveChannelChanged()
+    {
+        if (_uiSynchronizationContext != null)
+            _uiSynchronizationContext.Post(_ => ActiveChannelChanged?.Invoke(this, EventArgs.Empty), null);
+        else
+            ActiveChannelChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <returns>Server message id, or null to continue on the mesh path. Server mode throws instead of falling through.</returns>
+    private async Task<string?> TryServerDeliveryAsync(byte[] wire, CancellationToken cancellationToken)
+    {
+        var servers = _runtime.MessengerServers;
+        if (servers != null && MessengerServerSyncService.NeedsBotCatalogLookup(_chat))
+        {
+            var ensured = await servers
+                .TryEnsureBotChatFromCatalogAsync(_chat.Id, cancellationToken)
+                .ConfigureAwait(false);
+            if (ensured != null)
+                ApplyChatRow(ensured);
+        }
+
+        if (_chat.IsBot)
+        {
+            if (servers == null)
+            {
+                _logger.LogError("Chat {ChatId}: bot deliver — messenger servers not connected", _chat.Id);
+                throw new InvalidOperationException("Messenger-серверы не подключены.");
+            }
+
+            _logger.LogDebug(
+                "Chat {ChatId}: TryServerDelivery bot path peer={PeerId} wireLen={WireLen}",
+                _chat.Id, _chat.PeerNetworkIdShort, wire.Length);
+            var botAccepted = await servers.TryDeliverBotWireAsync(_chat, _user, wire, cancellationToken)
+                .ConfigureAwait(false);
+            if (!string.IsNullOrEmpty(botAccepted))
+            {
+                _logger.LogDebug(
+                    "Chat {ChatId}: bot deliver OK serverMessageId={ServerMessageId}",
+                    _chat.Id, botAccepted);
+                return botAccepted;
+            }
+
+            _logger.LogError(
+                "Chat {ChatId}: bot deliver failed peer={PeerId}",
+                _chat.Id, _chat.PeerNetworkIdShort);
+            throw new InvalidOperationException("Не удалось доставить сообщение боту через messenger-сервер.");
+        }
+
+        if (_deliveryPath == ChatDeliveryPath.Mesh)
+            return null;
+
+        if (servers == null)
+        {
+            if (_deliveryPath == ChatDeliveryPath.Server)
+                throw new InvalidOperationException("Messenger-серверы не подключены.");
+            return null;
+        }
+
+        _logger.LogDebug(
+            "Chat {ChatId}: TryServerDelivery human path peer={PeerId} wireLen={WireLen}",
+            _chat.Id, _chat.PeerNetworkIdShort, wire.Length);
+        var acceptedId = await servers.TryDeliverWireAsync(_chat, _user, wire, cancellationToken)
+            .ConfigureAwait(false);
+        if (!string.IsNullOrEmpty(acceptedId))
+        {
+            _logger.LogDebug(
+                "Chat {ChatId}: human deliver OK serverMessageId={ServerMessageId}",
+                _chat.Id, acceptedId);
+            return acceptedId;
+        }
+
+        if (_deliveryPath == ChatDeliveryPath.Server)
+            throw new InvalidOperationException("Абонент не найден на доступных messenger-серверах.");
+        return null;
     }
 }

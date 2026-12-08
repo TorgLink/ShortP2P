@@ -156,6 +156,7 @@ public sealed class AppDatabase
         await connection.CreateTableAsync<OutgoingServerMessageEntity>().ConfigureAwait(false);
         await connection.CreateTableAsync<BleDiscoveredPeerEntity>().ConfigureAwait(false);
         await connection.CreateTableAsync<MessengerServerEntity>().ConfigureAwait(false);
+        await connection.CreateTableAsync<BotVersionEntity>().ConfigureAwait(false);
         await connection.CreateTableAsync<PeerBlacklistEntity>().ConfigureAwait(false);
         await connection.CreateTableAsync<PeerProfileEntity>().ConfigureAwait(false);
 
@@ -172,6 +173,19 @@ public sealed class AppDatabase
         await TryAlterAsync(connection, "ALTER TABLE chats ADD COLUMN PeerKeySourceKind TEXT NULL")
             .ConfigureAwait(false);
         await TryAlterAsync(connection, "ALTER TABLE chats ADD COLUMN PeerKeySourceDetail TEXT NULL")
+            .ConfigureAwait(false);
+        await TryAlterAsync(connection, "ALTER TABLE chats ADD COLUMN DeliveryPath INTEGER NOT NULL DEFAULT 0")
+            .ConfigureAwait(false);
+        await TryAlterAsync(connection, "ALTER TABLE chats ADD COLUMN IsBot INTEGER NOT NULL DEFAULT 0")
+            .ConfigureAwait(false);
+        await TryAlterAsync(connection,
+                "ALTER TABLE chats ADD COLUMN BotCatalogChecked INTEGER NOT NULL DEFAULT 0")
+            .ConfigureAwait(false);
+        await TryAlterAsync(connection,
+                "ALTER TABLE chats ADD COLUMN MlKemSessionVerified INTEGER NOT NULL DEFAULT 0")
+            .ConfigureAwait(false);
+        await TryAlterAsync(connection,
+                "ALTER TABLE chats ADD COLUMN PeerAdvertisesMlKem INTEGER NOT NULL DEFAULT 0")
             .ConfigureAwait(false);
         await TryAlterAsync(connection,
             "ALTER TABLE messages ADD COLUMN DeliveryStatus INTEGER NOT NULL DEFAULT 2").ConfigureAwait(false);
@@ -209,6 +223,8 @@ public sealed class AppDatabase
             "ALTER TABLE messages ADD COLUMN TransferExpiresUtcTicks INTEGER NOT NULL DEFAULT 0")
             .ConfigureAwait(false);
         await TryAlterAsync(connection, "ALTER TABLE messages ADD COLUMN TransferState INTEGER NOT NULL DEFAULT 0")
+            .ConfigureAwait(false);
+        await TryAlterAsync(connection, "ALTER TABLE messages ADD COLUMN TransferChunkCount INTEGER NOT NULL DEFAULT 0")
             .ConfigureAwait(false);
 
         await MigrateBleDiscoveredPeersToFullNetworkIdAsync(connection).ConfigureAwait(false);

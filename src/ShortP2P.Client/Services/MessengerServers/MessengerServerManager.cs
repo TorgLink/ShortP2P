@@ -35,6 +35,12 @@ public sealed class MessengerServerManager : IAsyncDisposable
     private readonly SemaphoreSlim _gate = new(1, 1);
     private int _failoverBusy;
 
+    /// <summary>
+    /// Search visibility used when registering a new account on a messenger server (default true).
+    /// Hosts should keep this in sync with <c>P2pRoutingSettings.VisibleForSearch</c>.
+    /// </summary>
+    public bool VisibleForSearch { get; set; } = true;
+
     public MessengerServerManager(
         IMessengerServerRepository repository,
         AuthService auth,
@@ -102,7 +108,7 @@ public sealed class MessengerServerManager : IAsyncDisposable
                 target = null;
         }
 
-        if (target == null && !string.IsNullOrWhiteSpace(baseUrlHint))
+        if (target == null && baseUrlHint is not null && !string.IsNullOrWhiteSpace(baseUrlHint))
             target = await FindExistingByEndpointAsync(baseUrlHint, cancellationToken).ConfigureAwait(false);
 
         if (target == null)
@@ -129,6 +135,19 @@ public sealed class MessengerServerManager : IAsyncDisposable
         CloneStats(_rankStats.GetOrAdd(serverId, _ => new MessengerServerRankStats()));
 
     public bool IsServerAvailable(int serverId) => GetRankStats(serverId).IsAvailable;
+
+    /// <summary>Base URL of a live connection by server id, if present.</summary>
+    public bool TryGetServerBaseUrl(int serverId, out string? baseUrl)
+    {
+        if (_connections.TryGetValue(serverId, out var conn))
+        {
+            baseUrl = conn.Entity.BaseUrl;
+            return !string.IsNullOrWhiteSpace(baseUrl);
+        }
+
+        baseUrl = null;
+        return false;
+    }
 
     /// <summary>
     /// Статус для шапки: Disabled (серверы выкл.), Waiting, Connected, Disconnected.
@@ -203,6 +222,25 @@ public sealed class MessengerServerManager : IAsyncDisposable
 
     public void ClearRegisteredClients(int serverId) =>
         _registeredClients.TryRemove(serverId, out _);
+
+    /// <summary>Known registered clients on a server (from the last GetClients snapshot). Unknown → treat as high load.</summary>
+    public int GetRegisteredClientCount(int serverId)
+    {
+        if (!_registeredClients.TryGetValue(serverId, out var set))
+            return int.MaxValue;
+        return set.Count;
+    }
+
+    /// <summary>Trusted connections ordered for outbound delivery (trust, load, then rank stats).</summary>
+    public IReadOnlyList<MessengerServerConnection> OrderConnectionsForDelivery(
+        IEnumerable<MessengerServerConnection> connections) =>
+        connections
+            .Where(c => AllowsTraffic(c))
+            .OrderBy(c => c, Comparer<MessengerServerConnection>.Create((a, b) =>
+                MessengerServerDeliveryPreference.CompareConnections(
+                    a, b, GetRankStatsRef, GetRegisteredClientCount)))
+            .ThenBy(c => c.Entity.Id)
+            .ToList();
 
     public void RecordRequestSuccess(int serverId)
     {
@@ -784,7 +822,8 @@ public sealed class MessengerServerManager : IAsyncDisposable
                         Nick = entity.Nick,
                         NetworkId = entity.NetworkId,
                         Password = entity.AccountPassword,
-                        DeviceId = deviceId
+                        DeviceId = deviceId,
+                        VisibleForSearch = VisibleForSearch
                     },
                     cancellationToken).ConfigureAwait(false);
                 entity.IsRegistered = true;

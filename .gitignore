@@ -34,8 +34,18 @@ Thumbs.db
 ehthumbs.db
 
 /.vs
-*.litedb
+# LiteDB data files only — do not use *.litedb (matches Auth.LiteDB/ on Windows)
+messenger*.litedb
 /artifacts/winforms-check
 
 # Server packaging publish output
 /scripts/server/out/
+
+# Server Docker local env (copy from .env*.example)
+/scripts/server/docker/.env
+/scripts/server/docker/.env.Development
+/scripts/server/docker/.env.persistent.Release
+/scripts/server/docker/.env.persistent.Development
+
+# LibreOffice lock files
+.~lock.*#
