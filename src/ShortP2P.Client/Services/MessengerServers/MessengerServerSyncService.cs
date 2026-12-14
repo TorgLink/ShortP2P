@@ -171,6 +171,20 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
 
             try
             {
+                // TRL-63: re-run Check (certificate + fingerprint) for servers marked inactive by network.
+                await _manager.RecheckNetworkInactiveServersAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Messenger server network-inactive recheck round failed");
+            }
+
+            try
+            {
                 await Task.Delay(MessengerServerManager.PingPeriod, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)

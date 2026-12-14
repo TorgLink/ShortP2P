@@ -229,6 +229,123 @@ public sealed class MessengerServerManagerWireMockTests : IAsyncLifetime
         Assert.NotNull(stored);
         Assert.False(stored!.Active);
         Assert.True(stored.Trusted);
+        Assert.Equal(MessengerServerInactiveReason.Network, stored.InactiveReason);
+    }
+
+    [Fact]
+    public async Task SetActiveAsync_WhenUserTurnsOff_SetsManualReason()
+    {
+        StubCertificate("DE:AD:BE:EF");
+        Stub("POST", ApiRoutes.Register, 201);
+        Stub("POST", ApiRoutes.Login, 200, LoginJson);
+        var manager = await CreateSignedInManagerAsync();
+        var added = await manager.AddServerAsync(ServerUrl, CancelAfter());
+
+        await manager.SetActiveAsync(added.Id, active: false, CancelAfter());
+
+        var stored = await _servers.GetByIdAsync(added.Id);
+        Assert.NotNull(stored);
+        Assert.False(stored!.Active);
+        Assert.Equal(MessengerServerInactiveReason.Manual, stored.InactiveReason);
+        Assert.Empty(await manager.ListNetworkInactiveTrustedAsync(CancelAfter()));
+    }
+
+    [Fact]
+    public async Task RecheckNetworkInactiveServersAsync_RestoresNetworkInactive_WhenFingerprintMatches()
+    {
+        StubCertificate("DE:AD:BE:EF");
+        Stub("POST", ApiRoutes.Register, 201);
+        Stub("POST", ApiRoutes.Login, 200, LoginJson);
+        var manager = await CreateSignedInManagerAsync();
+        var added = await manager.AddServerAsync(ServerUrl, CancelAfter());
+
+        _server.Reset();
+        Stub("GET", ApiRoutes.ServerCertificate, 503, """{"code":"Unavailable","message":"down"}""");
+        await manager.RecheckServerAsync(added.Id, CancelAfter());
+
+        var before = await _servers.GetByIdAsync(added.Id);
+        Assert.NotNull(before);
+        Assert.False(before!.Active);
+        Assert.Equal(MessengerServerInactiveReason.Network, before.InactiveReason);
+
+        _server.Reset();
+        StubCertificate("de:ad:be:ef");
+
+        await manager.RecheckNetworkInactiveServersAsync(CancelAfter());
+
+        var stored = await _servers.GetByIdAsync(added.Id);
+        Assert.NotNull(stored);
+        Assert.True(stored!.Active);
+        Assert.True(stored.Trusted);
+        Assert.Equal(MessengerServerInactiveReason.None, stored.InactiveReason);
+        Assert.Empty(await manager.ListNetworkInactiveTrustedAsync(CancelAfter()));
+    }
+
+    [Fact]
+    public async Task RecheckNetworkInactiveServersAsync_DoesNotTouchManualInactive()
+    {
+        StubCertificate("DE:AD:BE:EF");
+        Stub("POST", ApiRoutes.Register, 201);
+        Stub("POST", ApiRoutes.Login, 200, LoginJson);
+        var manager = await CreateSignedInManagerAsync();
+        var added = await manager.AddServerAsync(ServerUrl, CancelAfter());
+        await manager.SetActiveAsync(added.Id, active: false, CancelAfter());
+
+        _server.Reset();
+        StubCertificate("de:ad:be:ef");
+        var certCallsBefore = Count("GET", ApiRoutes.ServerCertificate);
+
+        await manager.RecheckNetworkInactiveServersAsync(CancelAfter());
+
+        Assert.Equal(certCallsBefore, Count("GET", ApiRoutes.ServerCertificate));
+        var stored = await _servers.GetByIdAsync(added.Id);
+        Assert.NotNull(stored);
+        Assert.False(stored!.Active);
+        Assert.Equal(MessengerServerInactiveReason.Manual, stored.InactiveReason);
+    }
+
+    [Fact]
+    public async Task RecheckServerAsync_WhenRestoreManualFalse_LeavesManualInactive()
+    {
+        StubCertificate("DE:AD:BE:EF");
+        Stub("POST", ApiRoutes.Register, 201);
+        Stub("POST", ApiRoutes.Login, 200, LoginJson);
+        var manager = await CreateSignedInManagerAsync();
+        var added = await manager.AddServerAsync(ServerUrl, CancelAfter());
+        await manager.SetActiveAsync(added.Id, active: false, CancelAfter());
+
+        _server.Reset();
+        StubCertificate("de:ad:be:ef");
+
+        var result = await manager.RecheckServerAsync(added.Id, CancelAfter(), restoreManual: false);
+
+        Assert.Equal(MessengerServerRecheckStatus.AvailableAndTrusted, result.Status);
+        Assert.False(result.Server.Active);
+        Assert.Equal(MessengerServerInactiveReason.Manual, result.Server.InactiveReason);
+        var stored = await _servers.GetByIdAsync(added.Id);
+        Assert.NotNull(stored);
+        Assert.False(stored!.Active);
+        Assert.Equal(MessengerServerInactiveReason.Manual, stored.InactiveReason);
+    }
+
+    [Fact]
+    public async Task RecheckServerAsync_WhenUserClickedCheck_RestoresManualInactive()
+    {
+        StubCertificate("DE:AD:BE:EF");
+        Stub("POST", ApiRoutes.Register, 201);
+        Stub("POST", ApiRoutes.Login, 200, LoginJson);
+        var manager = await CreateSignedInManagerAsync();
+        var added = await manager.AddServerAsync(ServerUrl, CancelAfter());
+        await manager.SetActiveAsync(added.Id, active: false, CancelAfter());
+
+        _server.Reset();
+        StubCertificate("de:ad:be:ef");
+
+        var result = await manager.RecheckServerAsync(added.Id, CancelAfter(), restoreManual: true);
+
+        Assert.Equal(MessengerServerRecheckStatus.AvailableAndTrusted, result.Status);
+        Assert.True(result.Server.Active);
+        Assert.Equal(MessengerServerInactiveReason.None, result.Server.InactiveReason);
     }
 
     private string ServerUrl => (_server.Url ?? _server.Urls.First()).TrimEnd('/');

@@ -162,6 +162,21 @@ public sealed class AppDatabase
 
         await TryAlterAsync(connection,
             "ALTER TABLE messenger_servers ADD COLUMN TrustRating REAL NOT NULL DEFAULT 0.8").ConfigureAwait(false);
+        await TryAlterAsync(connection,
+            "ALTER TABLE messenger_servers ADD COLUMN InactiveReason INTEGER NOT NULL DEFAULT 0")
+            .ConfigureAwait(false);
+        // Existing inactive rows have no reason bit: treat as manual so auto-recheck does not
+        // re-enable servers the user turned off before this column existed.
+        try
+        {
+            await connection.ExecuteAsync(
+                    "UPDATE messenger_servers SET InactiveReason = 1 WHERE Active = 0 AND InactiveReason = 0")
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            // ignore
+        }
         await TryAlterAsync(connection, "ALTER TABLE users ADD COLUMN AboutMe TEXT NOT NULL DEFAULT ''")
             .ConfigureAwait(false);
         await TryAlterAsync(connection, "ALTER TABLE users ADD COLUMN Avatar BLOB NULL")

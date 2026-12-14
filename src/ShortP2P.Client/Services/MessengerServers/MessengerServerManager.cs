@@ -20,7 +20,7 @@ public sealed class MessengerServerManager : IAsyncDisposable
 {
     public static readonly TimeSpan DefaultHttpTimeout = TimeSpan.FromSeconds(90);
     public static readonly TimeSpan BlobHttpTimeout = TimeSpan.FromMinutes(10);
-    public static readonly TimeSpan PingPeriod = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan PingPeriod = TimeSpan.FromSeconds(5);
     public static readonly TimeSpan RatingRefreshPeriod = TimeSpan.FromMinutes(5);
     public const int MaxAskServersWorkers = 3;
     public static readonly TimeSpan PingTimeout = TimeSpan.FromSeconds(5);
@@ -58,6 +58,12 @@ public sealed class MessengerServerManager : IAsyncDisposable
 
     /// <summary>Raised after a server is marked untrusted: fallback server or mesh.</summary>
     public event EventHandler<MessengerServerFailoverEventArgs>? FailoverCompleted;
+
+    /// <summary>Raised when active/trust/reachability may have changed (header link status).</summary>
+    public event EventHandler? LinkStatusChanged;
+
+    private void RaiseLinkStatusChanged() =>
+        LinkStatusChanged?.Invoke(this, EventArgs.Empty);
 
     public async Task<IReadOnlyList<MessengerServerEntity>> ListAsync(CancellationToken cancellationToken = default)
     {
@@ -150,41 +156,50 @@ public sealed class MessengerServerManager : IAsyncDisposable
     }
 
     /// <summary>
-    /// Статус для шапки: Disabled (серверы выкл.), Waiting, Connected, Disconnected.
+    /// Status for the app header: Disabled / Waiting / Connected / Disconnected.
+    /// Waiting when at least one wanted server is unreachable or still connecting.
     /// </summary>
     public async Task<MessengerServerLinkStatus> GetLinkStatusAsync(
         CancellationToken cancellationToken = default)
     {
         var all = await ListAsync(cancellationToken).ConfigureAwait(false);
-        if (all.Count == 0 || !all.Any(s => s.Active))
+        if (all.Count == 0)
             return MessengerServerLinkStatus.Disabled;
 
-        var candidates = all.Where(s => s.Active && s.Trusted).ToList();
-        if (candidates.Count == 0)
-            return MessengerServerLinkStatus.Disconnected;
+        // Wanted = trusted servers the client should use: currently active, or down due to network.
+        var wanted = all
+            .Where(s => s.Trusted &&
+                        (s.Active || s.InactiveReason == MessengerServerInactiveReason.Network))
+            .ToList();
+        if (wanted.Count == 0)
+            return MessengerServerLinkStatus.Disabled;
 
         var anyConnected = false;
-        var anyPending = false;
-        foreach (var server in candidates)
+        var anyUnavailable = false;
+        foreach (var server in wanted)
         {
-            var stats = GetRankStats(server.Id);
-            if (_connections.TryGetValue(server.Id, out var conn) &&
-                conn.HasValidToken &&
-                stats.IsAvailable)
+            if (!server.Active || server.InactiveReason == MessengerServerInactiveReason.Network)
             {
-                anyConnected = true;
-                break;
+                anyUnavailable = true;
+                continue;
             }
 
-            if (stats.ConsecutiveFailures == 0)
-                anyPending = true;
+            var stats = GetRankStats(server.Id);
+            var connected = _connections.TryGetValue(server.Id, out var conn) &&
+                            conn.HasValidToken &&
+                            stats.IsAvailable;
+            if (connected)
+                anyConnected = true;
+            else
+                anyUnavailable = true;
         }
 
+        // At least one wanted server is down / not ready → yellow "waiting for network".
+        if (anyUnavailable)
+            return MessengerServerLinkStatus.Waiting;
         if (anyConnected)
             return MessengerServerLinkStatus.Connected;
-        if (anyPending)
-            return MessengerServerLinkStatus.Waiting;
-        return MessengerServerLinkStatus.Disconnected;
+        return MessengerServerLinkStatus.Waiting;
     }
 
     /// <summary>Replaces the known registered-client snapshot for a trusted server (from GetClients).</summary>
@@ -342,6 +357,7 @@ public sealed class MessengerServerManager : IAsyncDisposable
                 FingerprintSha256 = fingerprint,
                 Trusted = true,
                 Active = true,
+                InactiveReason = MessengerServerInactiveReason.None,
                 IsRegistered = false,
                 AccountPassword = password,
                 NetworkId = user.NetworkIdShort.Trim(),
@@ -380,88 +396,189 @@ public sealed class MessengerServerManager : IAsyncDisposable
     }
 
     /// <summary>
+    /// Trusted servers that were marked inactive after a network failure — candidates for auto recheck.
+    /// </summary>
+    public async Task<IReadOnlyList<MessengerServerEntity>> ListNetworkInactiveTrustedAsync(
+        CancellationToken cancellationToken = default)
+    {
+        var all = await ListAsync(cancellationToken).ConfigureAwait(false);
+        return all
+            .Where(s => s.Trusted &&
+                        s is { Active: false, InactiveReason: MessengerServerInactiveReason.Network })
+            .ToList();
+    }
+
+    /// <summary>
+    /// Probes certificate for every network-inactive trusted server (same Check as the UI button).
+    /// Does not restore servers the user turned off manually.
+    /// </summary>
+    public async Task RecheckNetworkInactiveServersAsync(CancellationToken cancellationToken = default)
+    {
+        if (_auth.CurrentUser == null)
+            return;
+
+        var servers = await ListNetworkInactiveTrustedAsync(cancellationToken).ConfigureAwait(false);
+        if (servers.Count == 0)
+            return;
+
+#if NETFRAMEWORK
+        await ParallelFx.ForEachAsync(
+#else
+        await Parallel.ForEachAsync(
+#endif
+            servers,
+            new ParallelOptions
+            {
+                MaxDegreeOfParallelism = Clamp(servers.Count, 1, 8),
+                CancellationToken = cancellationToken
+            },
+            async (server, ct) =>
+            {
+                try
+                {
+                    await RecheckServerAsync(server.Id, ct, restoreManual: false).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Network-inactive recheck failed for {BaseUrl}", server.BaseUrl);
+                }
+            }).ConfigureAwait(false);
+
+        RaiseLinkStatusChanged();
+    }
+
+    /// <summary>
     /// Probes the server certificate. If reachable and the fingerprint still matches the pin,
     /// restores <see cref="MessengerServerEntity.Active"/> and <see cref="MessengerServerEntity.Trusted"/>.
     /// Unreachable servers are marked inactive (trust is kept). A fingerprint mismatch marks the server untrusted and inactive.
     /// </summary>
+    /// <param name="serverId">Server ID</param>
+    /// <param name="cancellationToken"></param>
+    /// <param name="restoreManual">
+    /// When false, a server the user turned off manually stays inactive even if the certificate matches
+    /// (used by the background recovery poll). Explicit UI Check passes true.
+    /// </param>
     public async Task<MessengerServerRecheckResult> RecheckServerAsync(
         int serverId,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool restoreManual = true)
     {
         var user = RequireUser();
-        MessengerServerEntity? needFailover = null;
-        MessengerServerRecheckResult? result = null;
+        string baseUrl;
+        string expected;
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             var entity = await RequireOwnedServerAsync(user.Id, serverId, cancellationToken).ConfigureAwait(false);
-            var expected = MessengerServerConnection.NormalizeFingerprint(entity.FingerprintSha256);
+            baseUrl = entity.BaseUrl;
+            expected = MessengerServerConnection.NormalizeFingerprint(entity.FingerprintSha256);
+        }
+        finally
+        {
+            _gate.Release();
+        }
 
-            await using var probe = MessengerServerConnection.CreateBootstrap(entity.BaseUrl, DefaultHttpTimeout);
-            ServerCertificateResponse cert;
-            try
+        ServerCertificateResponse? cert = null;
+        Exception? probeError = null;
+        try
+        {
+            await using var probe = MessengerServerConnection.CreateBootstrap(baseUrl, PingTimeout);
+            using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            probeCts.CancelAfter(PingTimeout);
+            cert = await probe.Api.GetServerCertificateAsync(probeCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            probeError = ex;
+            _logger.LogWarning(ex, "Messenger server recheck failed for {BaseUrl}", baseUrl);
+        }
+
+        MessengerServerEntity? needFailover = null;
+        MessengerServerRecheckResult result;
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var entity = await RequireOwnedServerAsync(user.Id, serverId, cancellationToken).ConfigureAwait(false);
+            expected = MessengerServerConnection.NormalizeFingerprint(entity.FingerprintSha256);
+
+            if (probeError != null || cert == null)
             {
-                cert = await probe.Api.GetServerCertificateAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Messenger server recheck failed for {BaseUrl}", entity.BaseUrl);
-                await PersistInactiveAsync(entity, cancellationToken).ConfigureAwait(false);
-                return new MessengerServerRecheckResult
+                await PersistInactiveCoreAsync(entity, cancellationToken).ConfigureAwait(false);
+                result = new MessengerServerRecheckResult
                 {
                     Server = entity,
                     Status = MessengerServerRecheckStatus.Unreachable,
                     ExpectedFingerprint = expected,
-                    ErrorMessage = ex.Message
+                    ErrorMessage = probeError?.Message ?? "Certificate probe returned no response."
                 };
             }
-
-            var actual = MessengerServerConnection.NormalizeFingerprint(cert.FingerprintSha256);
-            if (!string.IsNullOrEmpty(actual) &&
-                MessengerServerConnection.FingerprintsEqual(expected, actual))
+            else
             {
-                entity.Trusted = true;
-                entity.Active = true;
-                await _repository.UpdateAsync(entity, cancellationToken).ConfigureAwait(false);
-                if (_connections.TryGetValue(entity.Id, out var restored))
-                    restored.UpdateEntity(entity);
-
-                _logger.LogInformation(
-                    "Messenger server recheck restored {BaseUrl} (id={Id}) as active and trusted.",
-                    entity.BaseUrl,
-                    entity.Id);
-
-                return new MessengerServerRecheckResult
+                var actual = MessengerServerConnection.NormalizeFingerprint(cert.FingerprintSha256);
+                if (!string.IsNullOrEmpty(actual) &&
+                    MessengerServerConnection.FingerprintsEqual(expected, actual))
                 {
-                    Server = entity,
-                    Status = MessengerServerRecheckStatus.AvailableAndTrusted,
-                    ExpectedFingerprint = expected,
-                    ActualFingerprint = actual
-                };
+                    var canRestore = restoreManual ||
+                                     entity.InactiveReason != MessengerServerInactiveReason.Manual;
+                    if (canRestore)
+                    {
+                        entity.Trusted = true;
+                        entity.Active = true;
+                        entity.InactiveReason = MessengerServerInactiveReason.None;
+                        await _repository.UpdateAsync(entity, cancellationToken).ConfigureAwait(false);
+                        if (_connections.TryGetValue(entity.Id, out var restored))
+                            restored.UpdateEntity(entity);
+
+                        _logger.LogInformation(
+                            "Messenger server recheck restored {BaseUrl} (id={Id}) as active and trusted.",
+                            entity.BaseUrl,
+                            entity.Id);
+                    }
+                    else
+                    {
+                        _logger.LogDebug(
+                            "Messenger server recheck matched {BaseUrl} but left inactive (manual).",
+                            entity.BaseUrl);
+                    }
+
+                    result = new MessengerServerRecheckResult
+                    {
+                        Server = entity,
+                        Status = MessengerServerRecheckStatus.AvailableAndTrusted,
+                        ExpectedFingerprint = expected,
+                        ActualFingerprint = actual
+                    };
+                }
+                else
+                {
+                    await PersistUntrustedCoreAsync(entity, cancellationToken).ConfigureAwait(false);
+                    await ReportClaimToPeersAsync(entity, ServerClaimReason.WRONGCERT, cancellationToken)
+                        .ConfigureAwait(false);
+
+                    _logger.LogError(
+                        "Messenger server recheck mismatch for {BaseUrl}. Expected {Expected}, got {Actual}. Marked untrusted.",
+                        entity.BaseUrl,
+                        expected,
+                        actual);
+
+                    needFailover = entity;
+                    result = new MessengerServerRecheckResult
+                    {
+                        Server = entity,
+                        Status = MessengerServerRecheckStatus.FingerprintMismatch,
+                        ExpectedFingerprint = expected,
+                        ActualFingerprint = string.IsNullOrEmpty(actual) ? "(empty)" : actual
+                    };
+                }
             }
-
-            await PersistUntrustedAsync(entity, cancellationToken).ConfigureAwait(false);
-            await ReportClaimToPeersAsync(entity, ServerClaimReason.WRONGCERT, cancellationToken)
-                .ConfigureAwait(false);
-
-            _logger.LogError(
-                "Messenger server recheck mismatch for {BaseUrl}. Expected {Expected}, got {Actual}. Marked untrusted.",
-                entity.BaseUrl,
-                expected,
-                actual);
-
-            needFailover = entity;
-            result = new MessengerServerRecheckResult
-            {
-                Server = entity,
-                Status = MessengerServerRecheckStatus.FingerprintMismatch,
-                ExpectedFingerprint = expected,
-                ActualFingerprint = string.IsNullOrEmpty(actual) ? "(empty)" : actual
-            };
         }
         finally
         {
@@ -470,7 +587,8 @@ public sealed class MessengerServerManager : IAsyncDisposable
 
         if (needFailover != null)
             await FailoverAfterUntrustAsync(needFailover, cancellationToken).ConfigureAwait(false);
-        return result!;
+        RaiseLinkStatusChanged();
+        return result;
     }
 
     /// <summary>
@@ -484,7 +602,10 @@ public sealed class MessengerServerManager : IAsyncDisposable
 
         var servers = await ListActiveTrustedAsync(cancellationToken).ConfigureAwait(false);
         if (servers.Count == 0)
+        {
+            RaiseLinkStatusChanged();
             return;
+        }
 
 #if NETFRAMEWORK
         await ParallelFx.ForEachAsync(
@@ -514,6 +635,8 @@ public sealed class MessengerServerManager : IAsyncDisposable
                     await PersistInactiveAsync(server, ct).ConfigureAwait(false);
                 }
             }).ConfigureAwait(false);
+
+        RaiseLinkStatusChanged();
     }
 
     public async Task SetActiveAsync(int serverId, bool active, CancellationToken cancellationToken = default)
@@ -530,6 +653,9 @@ public sealed class MessengerServerManager : IAsyncDisposable
             }
 
             entity.Active = active;
+            entity.InactiveReason = active
+                ? MessengerServerInactiveReason.None
+                : MessengerServerInactiveReason.Manual;
             await _repository.UpdateAsync(entity, cancellationToken).ConfigureAwait(false);
             if (_connections.TryGetValue(serverId, out var conn))
             {
@@ -542,6 +668,8 @@ public sealed class MessengerServerManager : IAsyncDisposable
         {
             _gate.Release();
         }
+
+        RaiseLinkStatusChanged();
     }
 
     public async Task DeleteServerAsync(int serverId, CancellationToken cancellationToken = default)
@@ -984,43 +1112,93 @@ public sealed class MessengerServerManager : IAsyncDisposable
         await PersistInactiveAsync(entity, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>Server is down / does not ping: deactivate, keep trusted.</summary>
+    /// <summary>Server is down / does not ping: deactivate, keep trusted. Acquires the manager gate.</summary>
     private async Task PersistInactiveAsync(MessengerServerEntity entity, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await PersistInactiveCoreAsync(entity, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        RaiseLinkStatusChanged();
+    }
+
+    /// <summary>Caller must hold <see cref="_gate"/>.</summary>
+    private async Task PersistInactiveCoreAsync(MessengerServerEntity entity, CancellationToken cancellationToken)
     {
         var latest = await _repository.GetByIdAsync(entity.Id, cancellationToken).ConfigureAwait(false);
         if (latest == null || !latest.Trusted)
         {
             entity.Active = false;
             entity.Trusted = false;
+            entity.InactiveReason = MessengerServerInactiveReason.None;
             return;
         }
 
-        if (!latest.Active)
+        // User turned the server off — never overwrite with a network reason.
+        if (latest.InactiveReason == MessengerServerInactiveReason.Manual)
+        {
+            entity.Active = false;
+            entity.Trusted = latest.Trusted;
+            entity.InactiveReason = MessengerServerInactiveReason.Manual;
+            return;
+        }
+
+        if (!latest.Active && latest.InactiveReason == MessengerServerInactiveReason.Network)
         {
             entity.Active = false;
             entity.Trusted = true;
+            entity.InactiveReason = MessengerServerInactiveReason.Network;
             return;
         }
 
+        var wasActive = latest.Active;
         latest.Active = false;
+        latest.InactiveReason = MessengerServerInactiveReason.Network;
         await _repository.UpdateAsync(latest, cancellationToken).ConfigureAwait(false);
         entity.Active = false;
         entity.Trusted = latest.Trusted;
+        entity.InactiveReason = MessengerServerInactiveReason.Network;
         if (_connections.TryGetValue(entity.Id, out var conn))
         {
             conn.UpdateEntity(entity);
             conn.ClearSession();
         }
 
-        await ReportClaimToPeersAsync(entity, ServerClaimReason.UNAVAILABLE, cancellationToken)
-            .ConfigureAwait(false);
+        if (wasActive)
+        {
+            await ReportClaimToPeersAsync(entity, ServerClaimReason.UNAVAILABLE, cancellationToken)
+                .ConfigureAwait(false);
+        }
     }
 
-    /// <summary>Fingerprint mismatch: untrusted and inactive. Drops the live HTTP session.</summary>
+    /// <summary>Fingerprint mismatch: untrusted and inactive. Acquires the manager gate.</summary>
     private async Task PersistUntrustedAsync(MessengerServerEntity entity, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await PersistUntrustedCoreAsync(entity, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        RaiseLinkStatusChanged();
+    }
+
+    /// <summary>Caller must hold <see cref="_gate"/>.</summary>
+    private async Task PersistUntrustedCoreAsync(MessengerServerEntity entity, CancellationToken cancellationToken)
     {
         entity.Trusted = false;
         entity.Active = false;
+        entity.InactiveReason = MessengerServerInactiveReason.None;
         await _repository.UpdateAsync(entity, cancellationToken).ConfigureAwait(false);
         await DropConnectionAsync(entity).ConfigureAwait(false);
         _registeredClients.TryRemove(entity.Id, out _);
