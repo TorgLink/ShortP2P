@@ -20,6 +20,12 @@ public sealed class MessengerServerEntity
 
     public bool Active { get; set; } = true;
 
+    /// <summary>
+    /// Why the server is inactive. <see cref="MessengerServerInactiveReason.Network"/> is
+    /// rechecked periodically; <see cref="MessengerServerInactiveReason.Manual"/> is not.
+    /// </summary>
+    public MessengerServerInactiveReason InactiveReason { get; set; } = MessengerServerInactiveReason.None;
+
     /// <summary>True after successful Register (or restored known account).</summary>
     public bool IsRegistered { get; set; }
 
