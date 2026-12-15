@@ -3,6 +3,7 @@ using ShortP2P.MessengerServer.Domain;
 using ShortP2P.MessengerServer.UseCases;
 using ShortP2P.MessengerServer.UseCases.Abstractions;
 using ShortP2P.MessengerServer.UseCases.Presence;
+using ShortP2P.MessengerServer.UseCases.Retention;
 
 namespace ShortP2P.MessengerServer.Api.Extensions;
 
@@ -26,24 +27,51 @@ public static class ApiResults
 
 public static class DtoMapping
 {
-    public static Message ToDomain(this MessageDto dto) => new()
+    public static Message ToDomain(this MessageDto dto)
     {
-        MessageId = dto.MessageId,
-        SrcNetworkId = dto.SrcNetworkId,
-        TgtNetworkId = dto.TgtNetworkId,
-        CreatedUtc = DateTime.SpecifyKind(dto.CreatedUtc, DateTimeKind.Utc),
-        UpdatedUtc = DateTime.SpecifyKind(dto.UpdatedUtc, DateTimeKind.Utc),
-        EncryptedDataBase64 = dto.EncryptedDataBase64
-    };
+        var targets = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        void Add(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+                return;
+            var trimmed = value.Trim();
+            if (seen.Add(trimmed))
+                targets.Add(trimmed);
+        }
+
+        if (dto.TgtNetworkIds is { Length: > 0 })
+        {
+            foreach (var id in dto.TgtNetworkIds)
+                Add(id);
+        }
+
+        Add(dto.TgtNetworkId);
+
+        return new Message
+        {
+            MessageId = dto.MessageId,
+            SrcNetworkId = dto.SrcNetworkId,
+            TgtNetworkId = targets.Count > 0 ? targets[0] : "",
+            TgtNetworkIds = targets,
+            CreatedUtc = DateTime.SpecifyKind(dto.CreatedUtc, DateTimeKind.Utc),
+            UpdatedUtc = DateTime.SpecifyKind(dto.UpdatedUtc, DateTimeKind.Utc),
+            EncryptedDataBase64 = dto.EncryptedDataBase64,
+            RetentionClass = RetentionPolicy.Normalize(dto.RetentionClass)
+        };
+    }
 
     public static MessageDto ToDto(this Message message) => new()
     {
         MessageId = message.MessageId,
         SrcNetworkId = message.SrcNetworkId,
         TgtNetworkId = message.TgtNetworkId,
+        TgtNetworkIds = message.ResolveTargetNetworkIds().ToArray(),
         CreatedUtc = message.CreatedUtc,
         UpdatedUtc = message.UpdatedUtc,
-        EncryptedDataBase64 = message.EncryptedDataBase64
+        EncryptedDataBase64 = message.EncryptedDataBase64,
+        RetentionClass = (byte)message.RetentionClass
     };
 
     public static ChatDto ToDto(this Chat chat) => new()

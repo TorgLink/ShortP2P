@@ -5,8 +5,10 @@ using ShortP2P.MessengerServer.Api.Validation;
 using ShortP2P.MessengerServer.Api.Validation.Models;
 using ShortP2P.MessengerServer.Contracts;
 using ShortP2P.MessengerServer.Contracts.Dtos;
+using ShortP2P.MessengerServer.Domain;
 using ShortP2P.MessengerServer.UseCases;
 using ShortP2P.MessengerServer.UseCases.Blobs;
+using ShortP2P.MessengerServer.UseCases.Retention;
 
 namespace ShortP2P.MessengerServer.Api.Controllers;
 
@@ -48,9 +50,10 @@ public sealed class BlobsController(
             using var buffer = new MemoryStream();
             await Request.Body.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
             var ciphertext = buffer.ToArray();
+            var retention = ParseRetentionClassHeader();
 
             await putBlobUseCase
-                .ExecuteAsync(new PutBlobCommand(blobId.Trim(), caller, tgt, ciphertext), cancellationToken)
+                .ExecuteAsync(new PutBlobCommand(blobId.Trim(), caller, tgt, ciphertext, retention), cancellationToken)
                 .ConfigureAwait(false);
 
             return Accepted();
@@ -134,6 +137,7 @@ public sealed class BlobsController(
 
             using var buffer = new MemoryStream();
             await Request.Body.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
+            var retention = ParseRetentionClassHeader();
 
             await putBlobChunkUseCase
                 .ExecuteAsync(
@@ -144,7 +148,8 @@ public sealed class BlobsController(
                         tgt,
                         totalChunks,
                         totalBytes,
-                        buffer.ToArray()),
+                        buffer.ToArray(),
+                        retention),
                     cancellationToken)
                 .ConfigureAwait(false);
 
@@ -207,5 +212,20 @@ public sealed class BlobsController(
         {
             return this.ToApiErrorResult(ex);
         }
+    }
+
+    private RetentionClass? ParseRetentionClassHeader()
+    {
+        if (!Request.Headers.TryGetValue(BlobLimits.RetentionClassHeader, out var values))
+            return null;
+
+        var raw = values.FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+
+        if (!byte.TryParse(raw.Trim(), out var code))
+            throw UseCaseException.Validation("retentionClass must be 0 (State) or 1 (Ephemeral).");
+
+        return RetentionPolicy.Normalize(code);
     }
 }

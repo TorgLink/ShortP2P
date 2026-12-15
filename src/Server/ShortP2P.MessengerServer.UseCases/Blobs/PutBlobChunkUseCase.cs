@@ -1,6 +1,7 @@
 using ShortP2P.MessengerServer.Contracts;
 using ShortP2P.MessengerServer.Domain;
 using ShortP2P.MessengerServer.UseCases.Abstractions;
+using ShortP2P.MessengerServer.UseCases.Retention;
 
 namespace ShortP2P.MessengerServer.UseCases.Blobs;
 
@@ -67,6 +68,10 @@ public sealed class PutBlobChunkUseCase(
             }
         }
 
+        var retention = command.RetentionClass is null
+            ? RetentionClass.Ephemeral
+            : RetentionPolicy.Normalize(command.RetentionClass);
+
         await chunks.AddAsync(
             new BlobChunk
             {
@@ -77,7 +82,8 @@ public sealed class PutBlobChunkUseCase(
                 TotalChunks = totalChunks,
                 TotalBytes = totalBytes,
                 Ciphertext = ciphertext,
-                CreatedUtc = clock.UtcNow
+                CreatedUtc = clock.UtcNow,
+                RetentionClass = retention
             },
             cancellationToken).ConfigureAwait(false);
     }

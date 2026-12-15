@@ -1,6 +1,7 @@
 using ShortP2P.MessengerServer.Api.Hosting;
 using ShortP2P.MessengerServer.Api.HostPowers;
 using ShortP2P.MessengerServer.Infrastructure.BotRateLimit;
+using ShortP2P.MessengerServer.Infrastructure.ClientRateLimit;
 using ShortP2P.MessengerServer.UseCases.Abstractions;
 using ShortP2P.MessengerServer.UseCases.Auth;
 using ShortP2P.MessengerServer.UseCases.BotAccess;
@@ -11,6 +12,7 @@ using ShortP2P.MessengerServer.UseCases.BotServer;
 using ShortP2P.MessengerServer.UseCases.BotTrust;
 using ShortP2P.MessengerServer.UseCases.Blobs;
 using ShortP2P.MessengerServer.UseCases.Chats;
+using ShortP2P.MessengerServer.UseCases.ClientRateLimit;
 using ShortP2P.MessengerServer.UseCases.Forwards;
 using ShortP2P.MessengerServer.UseCases.Hosting;
 using ShortP2P.MessengerServer.UseCases.Inbox;
@@ -34,6 +36,7 @@ public static class UseCasesServiceCollectionExtensions
         services.AddSingleton<IServerDiskSpace, DriveServerDiskSpace>();
         services.AddSingleton<IHostLoadInfoProvider, OsHostLoadInfoProvider>();
         services.AddSingleton<IBotRateLimiter, InMemoryBotRateLimiter>();
+        services.AddSingleton<IClientRateLimiter, InMemoryClientRateLimiter>();
         services.AddScoped<HostPowersMeasurementService>();
         services.AddScoped<GetTotalPowerUseCase>();
         services.AddScoped<GetFreePowersUseCase>();
@@ -57,6 +60,7 @@ public static class UseCasesServiceCollectionExtensions
         services.AddScoped<BotAccessLogService>();
         services.AddScoped<BotTrustGuard>();
         services.AddScoped<BotRateLimitGuard>();
+        services.AddScoped<ClientRateLimitGuard>();
         services.AddScoped<RegisterBotUseCase>();
         services.AddScoped<LoginBotUseCase>();
         services.AddScoped<RemoveBotUseCase>();

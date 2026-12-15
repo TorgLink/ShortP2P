@@ -107,18 +107,22 @@ public sealed class MessageRecord
     public string MessageId { get; set; } = "";
     public string SrcNetworkId { get; set; } = "";
     public string TgtNetworkId { get; set; } = "";
+    public List<string> TgtNetworkIds { get; set; } = [];
     public DateTime CreatedUtc { get; set; }
     public DateTime UpdatedUtc { get; set; }
     public string EncryptedDataBase64 { get; set; } = "";
+    public byte RetentionClassCode { get; set; }
 
     public Message ToDomain() => new()
     {
         MessageId = MessageId,
         SrcNetworkId = SrcNetworkId,
         TgtNetworkId = TgtNetworkId,
+        TgtNetworkIds = TgtNetworkIds.Count > 0 ? TgtNetworkIds.ToArray() : [],
         CreatedUtc = CreatedUtc,
         UpdatedUtc = UpdatedUtc,
-        EncryptedDataBase64 = EncryptedDataBase64
+        EncryptedDataBase64 = EncryptedDataBase64,
+        RetentionClass = (RetentionClass)RetentionClassCode
     };
 
     public static MessageRecord FromDomain(Message message) => new()
@@ -126,9 +130,11 @@ public sealed class MessageRecord
         MessageId = message.MessageId,
         SrcNetworkId = message.SrcNetworkId,
         TgtNetworkId = message.TgtNetworkId,
+        TgtNetworkIds = message.ResolveTargetNetworkIds().ToList(),
         CreatedUtc = message.CreatedUtc,
         UpdatedUtc = message.UpdatedUtc,
-        EncryptedDataBase64 = message.EncryptedDataBase64
+        EncryptedDataBase64 = message.EncryptedDataBase64,
+        RetentionClassCode = (byte)message.RetentionClass
     };
 }
 
@@ -165,6 +171,7 @@ public sealed class BlobRecord
     public byte[] Ciphertext { get; set; } = [];
     public long SizeBytes { get; set; }
     public DateTime CreatedUtc { get; set; }
+    public byte RetentionClassCode { get; set; }
 
     public Blob ToDomain() => new()
     {
@@ -173,7 +180,8 @@ public sealed class BlobRecord
         TgtNetworkId = TgtNetworkId,
         Ciphertext = Ciphertext,
         SizeBytes = SizeBytes,
-        CreatedUtc = CreatedUtc
+        CreatedUtc = CreatedUtc,
+        RetentionClass = (RetentionClass)RetentionClassCode
     };
 
     public static BlobRecord FromDomain(Blob blob) => new()
@@ -183,7 +191,8 @@ public sealed class BlobRecord
         TgtNetworkId = blob.TgtNetworkId,
         Ciphertext = blob.Ciphertext,
         SizeBytes = blob.SizeBytes,
-        CreatedUtc = blob.CreatedUtc
+        CreatedUtc = blob.CreatedUtc,
+        RetentionClassCode = (byte)blob.RetentionClass
     };
 }
 

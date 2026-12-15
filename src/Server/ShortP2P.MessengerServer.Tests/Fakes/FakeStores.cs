@@ -280,7 +280,8 @@ internal sealed class FakeMessageRepository(FakeStores store) : IMessageReposito
         CancellationToken cancellationToken = default)
     {
         IReadOnlyList<Message> list = store.Messages.Values
-            .Where(m => string.Equals(m.TgtNetworkId, tgtNetworkId, StringComparison.Ordinal))
+            .Where(m => m.ResolveTargetNetworkIds()
+                .Any(id => string.Equals(id, tgtNetworkId, StringComparison.Ordinal)))
             .ToArray();
         return Task.FromResult(list);
     }
@@ -295,6 +296,21 @@ internal sealed class FakeMessageRepository(FakeStores store) : IMessageReposito
     public Task RemoveOlderThanAsync(DateTime cutoffUtc, CancellationToken cancellationToken = default)
     {
         foreach (var id in store.Messages.Values.Where(m => m.CreatedUtc < cutoffUtc).Select(m => m.MessageId).ToArray())
+            store.Messages.TryRemove(id, out _);
+        return Task.CompletedTask;
+    }
+
+    public Task RemoveExpiredByRetentionAsync(
+        DateTime stateCutoffUtc,
+        DateTime ephemeralCutoffUtc,
+        CancellationToken cancellationToken = default)
+    {
+        foreach (var id in store.Messages.Values
+                     .Where(m => m.RetentionClass == RetentionClass.Ephemeral
+                         ? m.CreatedUtc < ephemeralCutoffUtc
+                         : m.CreatedUtc < stateCutoffUtc)
+                     .Select(m => m.MessageId)
+                     .ToArray())
             store.Messages.TryRemove(id, out _);
         return Task.CompletedTask;
     }
@@ -420,6 +436,21 @@ internal sealed class FakeBlobRepository(FakeStores store) : IBlobRepository
             store.Blobs.TryRemove(id, out _);
         return Task.CompletedTask;
     }
+
+    public Task RemoveExpiredByRetentionAsync(
+        DateTime stateCutoffUtc,
+        DateTime ephemeralCutoffUtc,
+        CancellationToken cancellationToken = default)
+    {
+        foreach (var id in store.Blobs.Values
+                     .Where(b => b.RetentionClass == RetentionClass.Ephemeral
+                         ? b.CreatedUtc < ephemeralCutoffUtc
+                         : b.CreatedUtc < stateCutoffUtc)
+                     .Select(b => b.BlobId)
+                     .ToArray())
+            store.Blobs.TryRemove(id, out _);
+        return Task.CompletedTask;
+    }
 }
 
 internal static class FakeStoresExtensions
@@ -458,7 +489,8 @@ internal sealed class FakeMessageCache : IMessageCache
         CancellationToken cancellationToken = default)
     {
         IReadOnlyList<Message> list = _entries.Values
-            .Where(m => string.Equals(m.TgtNetworkId, tgtNetworkId, StringComparison.Ordinal))
+            .Where(m => m.ResolveTargetNetworkIds()
+                .Any(id => string.Equals(id, tgtNetworkId, StringComparison.Ordinal)))
             .ToArray();
         return Task.FromResult(list);
     }

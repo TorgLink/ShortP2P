@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Options;
 using ShortP2P.MessengerServer.Domain;
 using ShortP2P.MessengerServer.UseCases.Abstractions;
+using ShortP2P.MessengerServer.UseCases.Retention;
 
 namespace ShortP2P.MessengerServer.UseCases.Inbox;
 
@@ -34,9 +35,11 @@ public sealed class PollInboxEventsUseCase(
         var deviceId = query.DeviceId.Trim();
         var opts = inboxOptions.Value;
         var timeoutSeconds = query.TimeoutSeconds ?? opts.MaxPollTimeoutSeconds;
-        var cutoff = clock.UtcNow - opts.MessageRetention;
+        var now = clock.UtcNow;
+        var legacyCutoff = now - opts.MessageRetention;
 
-        var snapshot = await ReadInboxAsync(caller, deviceId, cutoff, cancellationToken).ConfigureAwait(false);
+        var snapshot = await ReadInboxAsync(caller, deviceId, now, legacyCutoff, cancellationToken)
+            .ConfigureAwait(false);
         if (snapshot.Messages.Count > 0 || snapshot.ChatRequests.Count > 0 || snapshot.Forwards.Count > 0)
             return snapshot;
 
@@ -44,22 +47,27 @@ public sealed class PollInboxEventsUseCase(
             .WaitAsync(caller, deviceId, TimeSpan.FromSeconds(timeoutSeconds), cancellationToken)
             .ConfigureAwait(false);
 
-        return await ReadInboxAsync(caller, deviceId, cutoff, cancellationToken).ConfigureAwait(false);
+        return await ReadInboxAsync(caller, deviceId, clock.UtcNow, legacyCutoff, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     private async Task<PollInboxEventsResult> ReadInboxAsync(
         string caller,
         string deviceId,
-        DateTime cutoffUtc,
+        DateTime nowUtc,
+        DateTime legacyCutoffUtc,
         CancellationToken cancellationToken)
     {
+        var opts = inboxOptions.Value;
         var messageList = await ListMessagesForDeviceAsync(caller, deviceId, cancellationToken).ConfigureAwait(false);
-        messageList = messageList.Where(m => m.CreatedUtc >= cutoffUtc).ToArray();
+        messageList = messageList
+            .Where(m => RetentionPolicy.IsWithinRetention(m, nowUtc, opts))
+            .ToArray();
 
         var requests = await chatRequests
             .TakeForDeviceAsync(caller, deviceId, cancellationToken)
             .ConfigureAwait(false);
-        requests = [.. requests.Where(r => r.CreatedAtUtc >= cutoffUtc)];
+        requests = [.. requests.Where(r => r.CreatedAtUtc >= legacyCutoffUtc)];
 
         var now = clock.UtcNow;
         forwardHub.PurgeExpired(now);

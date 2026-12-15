@@ -35,6 +35,11 @@ namespace ShortP2P.MessengerServer.Persistence.Psql.Migrations
                     b.Property<DateTime>("CreatedUtc")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<byte>("RetentionClassCode")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("smallint")
+                        .HasDefaultValue((byte)0);
+
                     b.Property<long>("SizeBytes")
                         .HasColumnType("bigint");
 
@@ -51,6 +56,8 @@ namespace ShortP2P.MessengerServer.Persistence.Psql.Migrations
                     b.HasKey("BlobId");
 
                     b.HasIndex("CreatedUtc");
+
+                    b.HasIndex("RetentionClassCode", "CreatedUtc");
 
                     b.HasIndex("TgtNetworkId");
 
@@ -78,6 +85,11 @@ namespace ShortP2P.MessengerServer.Persistence.Psql.Migrations
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)");
 
+                    b.Property<byte>("RetentionClassCode")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("smallint")
+                        .HasDefaultValue((byte)0);
+
                     b.Property<string>("TgtNetworkId")
                         .IsRequired()
                         .HasMaxLength(64)
@@ -92,6 +104,8 @@ namespace ShortP2P.MessengerServer.Persistence.Psql.Migrations
                     b.HasKey("BlobId", "ChunkIndex");
 
                     b.HasIndex("CreatedUtc");
+
+                    b.HasIndex("RetentionClassCode", "CreatedUtc");
 
                     b.ToTable("blob_chunks", (string)null);
                 });
@@ -259,6 +273,11 @@ namespace ShortP2P.MessengerServer.Persistence.Psql.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<byte>("RetentionClassCode")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("smallint")
+                        .HasDefaultValue((byte)0);
+
                     b.Property<string>("SrcNetworkId")
                         .IsRequired()
                         .HasMaxLength(64)
@@ -269,12 +288,18 @@ namespace ShortP2P.MessengerServer.Persistence.Psql.Migrations
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)");
 
+                    b.PrimitiveCollection<string>("TgtNetworkIds")
+                        .IsRequired()
+                        .HasColumnType("jsonb");
+
                     b.Property<DateTime>("UpdatedUtc")
                         .HasColumnType("timestamp with time zone");
 
                     b.HasKey("MessageId");
 
                     b.HasIndex("CreatedUtc");
+
+                    b.HasIndex("RetentionClassCode", "CreatedUtc");
 
                     b.HasIndex("SrcNetworkId");
 

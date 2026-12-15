@@ -352,5 +352,11 @@ public class BotClientInteractionUseCaseTests
 
         public Task RemoveOlderThanAsync(DateTime cutoffUtc, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
+
+        public Task RemoveExpiredByRetentionAsync(
+            DateTime stateCutoffUtc,
+            DateTime ephemeralCutoffUtc,
+            CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
     }
 }

@@ -15,4 +15,10 @@ public sealed class Blob
     public required long SizeBytes { get; init; }
 
     public required DateTime CreatedUtc { get; init; }
+
+    /// <summary>
+    /// Feed attachment bodies are <see cref="RetentionClass.Ephemeral"/> (§2 №43).
+    /// Missing tag defaults to <see cref="RetentionClass.State"/>.
+    /// </summary>
+    public RetentionClass RetentionClass { get; init; } = RetentionClass.State;
 }

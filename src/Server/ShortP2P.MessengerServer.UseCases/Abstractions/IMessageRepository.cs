@@ -15,4 +15,12 @@ public interface IMessageRepository
     Task RemoveByIdsAsync(IReadOnlyCollection<string> messageIds, CancellationToken cancellationToken = default);
 
     Task RemoveOlderThanAsync(DateTime cutoffUtc, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Purge by transparent RetentionClass + CreatedUtc (State vs Ephemeral cutoffs). Does not read ciphertext.
+    /// </summary>
+    Task RemoveExpiredByRetentionAsync(
+        DateTime stateCutoffUtc,
+        DateTime ephemeralCutoffUtc,
+        CancellationToken cancellationToken = default);
 }

@@ -21,4 +21,10 @@ public interface IBlobChunkRepository
     Task RemoveByBlobIdAsync(string blobId, CancellationToken cancellationToken = default);
 
     Task RemoveOlderThanAsync(DateTime cutoffUtc, CancellationToken cancellationToken = default);
+
+    /// <summary>Purge by RetentionClass + CreatedUtc without reading ciphertext.</summary>
+    Task RemoveExpiredByRetentionAsync(
+        DateTime stateCutoffUtc,
+        DateTime ephemeralCutoffUtc,
+        CancellationToken cancellationToken = default);
 }

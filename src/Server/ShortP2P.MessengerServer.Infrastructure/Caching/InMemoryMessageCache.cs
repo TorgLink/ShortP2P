@@ -41,7 +41,8 @@ public sealed class InMemoryMessageCache(InMemoryCacheMemoryTracker memory, IClo
     {
         cancellationToken.ThrowIfCancellationRequested();
         IReadOnlyList<Message> list = _entries.Values
-            .Where(e => string.Equals(e.Message.TgtNetworkId, tgtNetworkId, StringComparison.Ordinal))
+            .Where(e => e.Message.ResolveTargetNetworkIds()
+                .Any(id => string.Equals(id, tgtNetworkId, StringComparison.Ordinal)))
             .Select(e => e.Message)
             .ToArray();
         return Task.FromResult(list);

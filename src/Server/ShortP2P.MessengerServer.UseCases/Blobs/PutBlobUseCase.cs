@@ -1,6 +1,7 @@
 using ShortP2P.MessengerServer.Contracts;
 using ShortP2P.MessengerServer.Domain;
 using ShortP2P.MessengerServer.UseCases.Abstractions;
+using ShortP2P.MessengerServer.UseCases.Retention;
 
 namespace ShortP2P.MessengerServer.UseCases.Blobs;
 
@@ -36,6 +37,11 @@ public sealed class PutBlobUseCase(IBlobRepository blobs, IClock clock)
             throw UseCaseException.Conflict("A blob with this id already exists.");
         }
 
+        // Feed attachment bodies are Ephemeral (§2 №43). Explicit tag wins; missing → Ephemeral for blobs.
+        var retention = command.RetentionClass is null
+            ? RetentionClass.Ephemeral
+            : RetentionPolicy.Normalize(command.RetentionClass);
+
         var now = clock.UtcNow;
         await blobs.AddAsync(
             new Blob
@@ -45,7 +51,8 @@ public sealed class PutBlobUseCase(IBlobRepository blobs, IClock clock)
                 TgtNetworkId = tgt,
                 Ciphertext = ciphertext,
                 SizeBytes = ciphertext.Length,
-                CreatedUtc = now
+                CreatedUtc = now,
+                RetentionClass = retention
             },
             cancellationToken).ConfigureAwait(false);
     }

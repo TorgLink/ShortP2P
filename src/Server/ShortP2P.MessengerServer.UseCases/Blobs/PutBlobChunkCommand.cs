@@ -1,3 +1,5 @@
+using ShortP2P.MessengerServer.Domain;
+
 namespace ShortP2P.MessengerServer.UseCases.Blobs;
 
 public sealed record PutBlobChunkCommand(
@@ -7,4 +9,5 @@ public sealed record PutBlobChunkCommand(
     string TgtNetworkId,
     int TotalChunks,
     long TotalBytes,
-    byte[] Ciphertext);
+    byte[] Ciphertext,
+    RetentionClass? RetentionClass = null);
