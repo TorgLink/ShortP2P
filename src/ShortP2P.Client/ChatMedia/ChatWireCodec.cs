@@ -47,6 +47,14 @@ public static class ChatWireCodec
     public static bool IsForbiddenOnMeshtastic(byte kind) =>
         kind is KindImage or KindFile or KindTransferOffer or KindTransferControl or KindUserInfo;
 
+    /// <summary>
+    /// SHO-31 / TLP-1 §13: Image, File, Transfer*, UserInfo must not go over Meshtastic/LoRa.
+    /// Used by Groups channel policy (TRL-74) and tests.
+    /// </summary>
+    public static bool IsForbiddenOnMeshtastic(ChatWireMessage? message) =>
+        message is ChatWireImage or ChatWireFile or ChatWireTransferOffer or ChatWireTransferControl
+            or ChatWireUserInfo;
+
     /// <summary>Short English label for Meshtastic skip logs (SHO-31).</summary>
     public static string DescribeForbiddenKind(byte kind) => kind switch
     {
