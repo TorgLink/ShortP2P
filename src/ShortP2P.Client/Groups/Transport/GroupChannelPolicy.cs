@@ -16,7 +16,7 @@ public static class GroupChannelPolicy
     /// <summary>Server message API ciphertext cap: 256 KiB (<see cref="MessageLimits.MaxCiphertextBytes"/>).</summary>
     public const int MaxServerCiphertextBytes = MessageLimits.MaxCiphertextBytes;
 
-    /// <summary>§2 #35: CR/approvals outrank outgoing MSG/attachments above this size (10 KiB).</summary>
+    /// <summary>CR/approvals outrank outgoing MSG/attachments above this size (10 KiB).</summary>
     public const int CrPriorityOverAttachmentBytes = 10 * 1024;
 
     public static GroupPayloadPlane PlaneOf(GroupPayloadKind kind) => kind switch

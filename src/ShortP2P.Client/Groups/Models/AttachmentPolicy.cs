@@ -1,6 +1,6 @@
 namespace ShortP2P.Client.Groups.Models;
 
-/// <summary>Owner-controlled attachment toggles and max sizes for a group (§2 #17 / §6.3a).</summary>
+/// <summary>Owner-controlled attachment toggles and max sizes for a group.</summary>
 public sealed class AttachmentPolicy
 {
     /// <summary>Default photo cap: 100 KiB.</summary>

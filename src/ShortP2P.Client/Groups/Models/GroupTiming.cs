@@ -1,7 +1,7 @@
 namespace ShortP2P.Client.Groups.Models;
 
 /// <summary>
-/// Shared time windows from TLP-1 (§2 #34 ping activity for quorum N; CR open window).
+/// Shared time windows from TLP-1 (ping activity for quorum N; CR open window).
 /// </summary>
 public static class GroupTiming
 {

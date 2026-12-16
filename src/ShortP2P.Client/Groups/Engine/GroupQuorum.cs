@@ -18,7 +18,7 @@ namespace ShortP2P.Client.Groups.Engine;
 /// </summary>
 public static class GroupQuorum
 {
-    /// <summary>§2 #34: Active humans must have an accepted ping within this window.</summary>
+    /// <summary>Active humans must have an accepted ping within this window.</summary>
     public static readonly TimeSpan ActivityWindow = GroupTiming.ActivityAndCrTimeout;
 
     /// <summary>N = 1..UnanimousMaxN require all N approvals.</summary>
