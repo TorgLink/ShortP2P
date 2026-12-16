@@ -1,4 +1,5 @@
 using ShortP2P.Auth.Data;
+using ShortP2P.Client.Groups.Data;
 using SQLite;
 
 namespace ShortP2P.Client.Data;
@@ -159,6 +160,17 @@ public sealed class AppDatabase
         await connection.CreateTableAsync<BotVersionEntity>().ConfigureAwait(false);
         await connection.CreateTableAsync<PeerBlacklistEntity>().ConfigureAwait(false);
         await connection.CreateTableAsync<PeerProfileEntity>().ConfigureAwait(false);
+
+        // TLP-1 Groups v1 — local Actual State / CR / sender keys / feed (client DAL).
+        await connection.CreateTableAsync<GroupEntity>().ConfigureAwait(false);
+        await connection.CreateTableAsync<GroupMembershipEntity>().ConfigureAwait(false);
+        await connection.CreateTableAsync<GroupStickyBanEntity>().ConfigureAwait(false);
+        await connection.CreateTableAsync<GroupJoinRequestEntity>().ConfigureAwait(false);
+        await connection.CreateTableAsync<GroupChangeRequestEntity>().ConfigureAwait(false);
+        await connection.CreateTableAsync<GroupChangeVoteEntity>().ConfigureAwait(false);
+        await connection.CreateTableAsync<GroupPingActivityEntity>().ConfigureAwait(false);
+        await connection.CreateTableAsync<GroupSenderKeyEntity>().ConfigureAwait(false);
+        await connection.CreateTableAsync<GroupFeedMessageEntity>().ConfigureAwait(false);
 
         await TryAlterAsync(connection,
             "ALTER TABLE messenger_servers ADD COLUMN TrustRating REAL NOT NULL DEFAULT 0.8").ConfigureAwait(false);

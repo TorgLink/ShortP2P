@@ -36,6 +36,9 @@ public interface IGroupSenderKeyReshareCoordinator
 /// </summary>
 public sealed class GroupSenderKeyDistributionPlanner : IGroupSenderKeyReshareCoordinator
 {
+    /// <summary>Planning estimate for TECH sender-key distribution ciphertext (~256 B).</summary>
+    public const int EstimatedDistributionPayloadBytes = 256;
+
     private readonly List<(Guid GroupId, string RemovedNetworkId, GroupSenderKeyReshareTrigger Trigger)> _pending =
         new();
 
@@ -114,7 +117,7 @@ public sealed class GroupSenderKeyDistributionPlanner : IGroupSenderKeyReshareCo
             serverGloballyAvailable,
             senderPath,
             payloadCharCount: 0,
-            payloadByteCount: 256);
+            payloadByteCount: EstimatedDistributionPayloadBytes);
     }
 #pragma warning restore IDE0060
 

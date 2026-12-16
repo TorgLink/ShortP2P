@@ -1,5 +1,6 @@
 using ShortP2P.Client.ChatMedia;
 using ShortP2P.Client.Services;
+using ShortP2P.MessengerServer.Contracts;
 
 namespace ShortP2P.Client.Groups.Transport;
 
@@ -12,8 +13,11 @@ public static class GroupChannelPolicy
     /// <summary>Same cap as <see cref="ChatP2PSession.MaxMeshtasticMessageChars"/>.</summary>
     public const int MaxMeshtasticMessageChars = ChatP2PSession.MaxMeshtasticMessageChars;
 
-    /// <summary>Server message API ciphertext cap (MessageLimits.MaxCiphertextBytes).</summary>
-    public const int MaxServerCiphertextBytes = 262_144;
+    /// <summary>Server message API ciphertext cap: 256 KiB (<see cref="MessageLimits.MaxCiphertextBytes"/>).</summary>
+    public const int MaxServerCiphertextBytes = MessageLimits.MaxCiphertextBytes;
+
+    /// <summary>CR/approvals outrank outgoing MSG/attachments above this size (10 KiB).</summary>
+    public const int CrPriorityOverAttachmentBytes = 10 * 1024;
 
     public static GroupPayloadPlane PlaneOf(GroupPayloadKind kind) => kind switch
     {

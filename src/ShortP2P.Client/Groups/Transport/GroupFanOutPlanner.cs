@@ -9,6 +9,9 @@ namespace ShortP2P.Client.Groups.Transport;
 /// </summary>
 public static class GroupFanOutPlanner
 {
+    /// <summary>Char-length estimate for an attachment stub on LoRa when the full body is rejected.</summary>
+    public const int AttachmentStubEstimateChars = 32;
+
     public static GroupFanOutPlan Plan(
         Guid logicalPayloadId,
         GroupPayloadKind kind,
@@ -53,7 +56,7 @@ public static class GroupFanOutPlanner
                 if (NeedsBodyOnThickChannel(kind)
                     && !string.IsNullOrWhiteSpace(member.MeshId)
                     && GroupChannelPolicy.Evaluate(GroupPayloadKind.MsgAttachmentStub,
-                        GroupTransportChannel.LoRa, payloadCharCount: 32).IsAllowed)
+                        GroupTransportChannel.LoRa, payloadCharCount: AttachmentStubEstimateChars).IsAllowed)
                 {
                     mesh.Add(new GroupMeshUnicast(member.NetworkIdShort, member.MeshId!));
                     stubs.Add(member.NetworkIdShort);
