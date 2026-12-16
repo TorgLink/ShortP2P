@@ -80,7 +80,7 @@ public static class GroupFanOutPlanner
                     if (string.IsNullOrWhiteSpace(member.MeshId))
                     {
                         rejected.Add(new GroupFanOutRejection(member.NetworkIdShort,
-                            "LoRa selected but MeshId unknown; no radio-broadcast in v1 (§2 #53)."));
+                            "LoRa selected but MeshId unknown; no radio-broadcast in v1."));
                         break;
                     }
 

@@ -80,14 +80,14 @@ public static class GroupChannelPolicy
         ChatWireMessage? framedWire)
     {
         if (framedWire != null && ChatWireCodec.IsForbiddenOnMeshtastic(framedWire))
-            return GroupChannelDecision.MustNot("SHO-31: framed binary/UserInfo forbidden on Meshtastic.");
+            return GroupChannelDecision.MustNot("Framed binary/UserInfo forbidden on Meshtastic.");
 
         return kind switch
         {
             GroupPayloadKind.MsgBinaryBody or GroupPayloadKind.MsgTransfer
                 or GroupPayloadKind.UserInfo or GroupPayloadKind.CrSnapshotOrAvatarBody
                 or GroupPayloadKind.TechSenderKeyDistribution
-                => GroupChannelDecision.MustNot("§13.3 MUST NOT full body / key distribution on LoRa."),
+                => GroupChannelDecision.MustNot("Full body and key distribution must not go over LoRa."),
 
             GroupPayloadKind.MsgLongOrCompressedText
                 => GroupChannelDecision.MustNot("Long / CompressedText MUST NOT on Meshtastic."),
@@ -104,7 +104,7 @@ public static class GroupChannelPolicy
             // §2 #39: do not require a separate Mesh receipt when one already exists from node/server
             GroupPayloadKind.TechCrDeliveryReceipt
                 => GroupChannelDecision.MustNot(
-                    "Mesh CR receipt not required when node/server receipt exists (§2 #39)."),
+                    "Mesh CR receipt not required when node/server receipt exists."),
 
             _ => GroupChannelDecision.MustNot("Payload kind not allowed on LoRa in v1.")
         };
