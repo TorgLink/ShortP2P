@@ -90,6 +90,7 @@ public sealed class GroupSenderKeyDistributionPlanner : IGroupSenderKeyReshareCo
     /// Remaining Active members (except local and removed) receive a new generation distribution.
     /// Prefer Server/UDP via <see cref="GroupFanOutPlanner"/>; LoRa MUST NOT carry full distribution.
     /// </summary>
+#pragma warning disable IDE0060 // Reserved for future reseal/generation tagging at plan time
     public static GroupFanOutPlan PlanReshareFanOut(
         Guid groupId,
         uint newGeneration,
@@ -99,9 +100,6 @@ public sealed class GroupSenderKeyDistributionPlanner : IGroupSenderKeyReshareCo
         ChatDeliveryPath senderPath = ChatDeliveryPath.Auto,
         string? excludeNetworkIdShort = null)
     {
-        _ = groupId;
-        _ = newGeneration;
-
         var active = members.Where(m =>
             m.Status == GroupMemberTransportStatus.Active
             && !ChatRepository.PeerNetworkIdsEqual(m.NetworkIdShort, localNetworkIdShort)
@@ -118,6 +116,7 @@ public sealed class GroupSenderKeyDistributionPlanner : IGroupSenderKeyReshareCo
             payloadCharCount: 0,
             payloadByteCount: 256);
     }
+#pragma warning restore IDE0060
 
     /// <summary>
     /// After local apply of Exclude/Ban (data layer) or accepted LeaveNotice — enqueue auto re-share of own key.
