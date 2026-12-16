@@ -7,8 +7,8 @@ internal static class GroupIds
     public static string Canonical(string? networkId) =>
         ChatRepository.CanonicalPeerNetworkId(networkId);
 
-    public static bool Equal(string? a, string? b) =>
-        ChatRepository.PeerNetworkIdsEqual(a, b);
+    public static bool Equal(string? src, string? tgt) =>
+        ChatRepository.PeerNetworkIdsEqual(src, tgt);
 
     public static string GuidKey(Guid id) => id.ToString("D");
 
