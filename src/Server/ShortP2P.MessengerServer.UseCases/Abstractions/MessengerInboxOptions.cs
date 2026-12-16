@@ -25,6 +25,6 @@ public sealed class MessengerInboxOptions
     /// <summary>TTL for <c>RetentionClass.Ephemeral</c> ciphertext / feed blobs (§2 №19, №43). Default ≤ 1 day.</summary>
     public TimeSpan EphemeralRetention { get; set; } = TimeSpan.FromDays(DefaultEphemeralRetentionDays);
 
-    /// <summary>Online if last device touch is within this window (1.5 × max poll).</summary>
+    /// <summary>Online if last device touch is within this window (OnlineTimeoutPollMultiplier × max poll).</summary>
     public TimeSpan OnlineTimeout => TimeSpan.FromSeconds(MaxPollTimeoutSeconds * OnlineTimeoutPollMultiplier);
 }
