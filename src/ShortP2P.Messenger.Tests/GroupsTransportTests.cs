@@ -115,12 +115,10 @@ public class GroupsTransportTests
     }
 
     [Fact]
-    public void CatchUpOrder_ServerFirst_EvenOnManualMeshOutgoing()
+    public void CatchUpOrder_ServerFirst_WhenAvailable_ElseUdp()
     {
-        var order = GroupCatchUpOrder.ForInbound(
-            GroupRetentionClass.Ephemeral,
-            serverAvailable: true,
-            senderOutgoingPath: ChatDeliveryPath.Mesh);
+        // §2 #40: order is fixed; outbound Mesh / feed class are not API inputs and must not reorder.
+        var order = GroupCatchUpOrder.ForInbound(serverAvailable: true);
 
         Assert.Equal(
             new[]
@@ -132,14 +130,9 @@ public class GroupsTransportTests
             },
             order);
 
-        var stateOrder = GroupCatchUpOrder.ForInbound(
-            GroupRetentionClass.State,
-            serverAvailable: true,
-            ChatDeliveryPath.Auto);
-        Assert.Equal(GroupTransportChannel.Server, stateOrder[0]);
+        Assert.Equal(GroupTransportChannel.Server, order[0]);
 
-        var noServer = GroupCatchUpOrder.ForInbound(GroupRetentionClass.State, serverAvailable: false,
-            ChatDeliveryPath.Auto);
+        var noServer = GroupCatchUpOrder.ForInbound(serverAvailable: false);
         Assert.Equal(GroupTransportChannel.Udp, noServer[0]);
         Assert.DoesNotContain(GroupTransportChannel.Server, noServer);
 

@@ -1,10 +1,10 @@
-using ShortP2P.Client.Services;
-
 namespace ShortP2P.Client.Groups.Transport;
 
 /// <summary>
 /// TRL-75: catch-up order Server → UDP → Bluetooth → LoRa for Actual State (§2 #21)
 /// and for Ephemeral feed when server is available (§2 #40), even if sender path is manual Mesh.
+/// Feed class and outbound path are intentionally not inputs: inbound catch-up must not reorder
+/// when the sender uses Mesh (§2 #40).
 /// </summary>
 public static class GroupCatchUpOrder
 {
@@ -17,17 +17,11 @@ public static class GroupCatchUpOrder
     ];
 
     /// <summary>
-    /// Inbound catch-up never skips Server when it is available, regardless of
-    /// <paramref name="senderOutgoingPath"/> (manual Mesh still polls server first for feed/state).
+    /// Inbound catch-up never skips Server when it is available.
+    /// Manual Mesh outbound path and retention class do not change this order (§2 #40).
     /// </summary>
-    public static IReadOnlyList<GroupTransportChannel> ForInbound(
-        GroupRetentionClass feedClass,
-        bool serverAvailable,
-        ChatDeliveryPath senderOutgoingPath)
+    public static IReadOnlyList<GroupTransportChannel> ForInbound(bool serverAvailable)
     {
-        _ = feedClass;
-        _ = senderOutgoingPath; // outbound Mesh must not reorder inbound catch-up (§2 #40)
-
         if (serverAvailable)
             return Channels;
 

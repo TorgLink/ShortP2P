@@ -47,12 +47,12 @@ public sealed class GroupSession
             payloadByteCount,
             framedWire);
 
-    /// <summary>Inbound catch-up channel order for Actual State or Ephemeral feed (TRL-75).</summary>
-    public IReadOnlyList<GroupTransportChannel> CatchUpChannels(
-        GroupRetentionClass feedClass,
-        bool serverAvailable,
-        ChatDeliveryPath senderOutgoingPath) =>
-        GroupCatchUpOrder.ForInbound(feedClass, serverAvailable, senderOutgoingPath);
+    /// <summary>
+    /// Inbound catch-up channel order for Actual State or Ephemeral feed (TRL-75).
+    /// Independent of feed class and outbound Mesh path (§2 #40).
+    /// </summary>
+    public IReadOnlyList<GroupTransportChannel> CatchUpChannels(bool serverAvailable) =>
+        GroupCatchUpOrder.ForInbound(serverAvailable);
 
     /// <summary>TRL-77: record first CR delivery receipt only.</summary>
     public bool TryRecordCrDeliveryReceipt(GroupCrDeliveryReceipt receipt)
