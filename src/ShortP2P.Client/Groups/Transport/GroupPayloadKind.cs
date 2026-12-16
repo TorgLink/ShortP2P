@@ -1,7 +1,7 @@
 namespace ShortP2P.Client.Groups.Transport;
 
 /// <summary>
-/// Payload shapes for channel policy matrix §13.3 (TRL-74). Not a second Actual State schema.
+/// Payload shapes for the channel policy matrix. Not a second Actual State schema.
 /// </summary>
 public enum GroupPayloadKind : byte
 {

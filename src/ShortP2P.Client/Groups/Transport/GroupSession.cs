@@ -4,7 +4,7 @@ using ShortP2P.Client.Services;
 namespace ShortP2P.Client.Groups.Transport;
 
 /// <summary>
-/// TRL-73 entry: GroupSession network façade over fan-out planner + channel policy + catch-up order.
+/// GroupSession network façade over fan-out planner + channel policy + catch-up order.
 /// Extends the 1:1 <see cref="ChatP2PSession"/> / <see cref="ChatDeliveryPath"/> patterns without owning
 /// Actual State SQLite schema or server TTL endpoints.
 /// </summary>
@@ -26,7 +26,7 @@ public sealed class GroupSession
     public GroupCrDeliveryReceiptTracker CrDeliveryReceipts => _crReceipts;
     public GroupSenderKeyDistributionPlanner SenderKeys => _senderKeys;
 
-    /// <summary>Who to send to for one logical payload id (§13.4 / §2 #38 multi-target).</summary>
+    /// <summary>Who to send to for one logical payload id (multi-target server put when applicable).</summary>
     public GroupFanOutPlan PlanFanOut(
         Guid logicalPayloadId,
         GroupPayloadKind kind,
@@ -48,13 +48,13 @@ public sealed class GroupSession
             framedWire);
 
     /// <summary>
-    /// Inbound catch-up channel order for Actual State or Ephemeral feed (TRL-75).
-    /// Independent of feed class and outbound Mesh path (§2 #40).
+    /// Inbound catch-up channel order for Actual State or Ephemeral feed.
+    /// Independent of feed class and outbound Mesh path.
     /// </summary>
     public IReadOnlyList<GroupTransportChannel> CatchUpChannels(bool serverAvailable) =>
         GroupCatchUpOrder.ForInbound(serverAvailable);
 
-    /// <summary>TRL-77: record first CR delivery receipt only.</summary>
+    /// <summary>Record first CR delivery receipt only.</summary>
     public bool TryRecordCrDeliveryReceipt(GroupCrDeliveryReceipt receipt)
     {
         if (receipt.GroupId != GroupId)
@@ -62,7 +62,7 @@ public sealed class GroupSession
         return _crReceipts.TryRecordFirst(receipt);
     }
 
-    /// <summary>TRL-76: process LeaveNotice TECH after signature verify.</summary>
+    /// <summary>Process LeaveNotice TECH after signature verify.</summary>
     public GroupLeaveNoticeVerifyResult ProcessLeaveNotice(
         GroupLeaveNoticeEnvelope notice,
         IGroupLeaveNoticeVerifier verifier,
@@ -74,7 +74,7 @@ public sealed class GroupSession
         return GroupLeaveNoticeHandler.ProcessInbound(notice, verifier, applier, _senderKeys);
     }
 
-    /// <summary>TRL-78: after local Exclude/Ban apply — auto re-share own sender key.</summary>
+    /// <summary>After local Exclude/Ban apply — auto re-share own sender key.</summary>
     public void OnLocalMembershipCut(string removedNetworkIdShort, GroupSenderKeyReshareTrigger trigger) =>
         GroupSenderKeyDistributionPlanner.NotifyMembershipCut(
             _senderKeys, GroupId, removedNetworkIdShort, trigger);

@@ -2,7 +2,7 @@ using ShortP2P.Client.Services;
 
 namespace ShortP2P.Client.Groups.Transport;
 
-/// <summary>TRL-78 / §2 #31/#44: why local node must re-share its own chain key.</summary>
+/// <summary>Why local node must re-share its own chain key.</summary>
 public enum GroupSenderKeyReshareTrigger : byte
 {
     ExcludeMember = 1,
@@ -24,15 +24,15 @@ public sealed record GroupSenderKeyDistributionFrame(
     byte[] SealedMaterial,
     GroupRetentionClass RetentionClass = GroupRetentionClass.State);
 
-/// <summary>Coordinates auto re-share after Exclude / Ban / LeaveNotice (§2 #44).</summary>
+/// <summary>Coordinates auto re-share after Exclude / Ban / LeaveNotice.</summary>
 public interface IGroupSenderKeyReshareCoordinator
 {
     void OnMemberRemoved(Guid groupId, string removedNetworkIdShort, GroupSenderKeyReshareTrigger trigger);
 }
 
 /// <summary>
-/// TRL-78: plans distribution targets and auto re-share of *own* chain key after membership cut.
-/// Does not rotate anyone else's key (no forced CR). Mesh: no radio-broadcast of keys (§13.3).
+/// Plans distribution targets and auto re-share of *own* chain key after membership cut.
+/// Does not rotate anyone else's key (no forced CR). Mesh: no radio-broadcast of keys.
 /// </summary>
 public sealed class GroupSenderKeyDistributionPlanner : IGroupSenderKeyReshareCoordinator
 {

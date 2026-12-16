@@ -1,7 +1,7 @@
 namespace ShortP2P.Client.Groups.Transport;
 
 /// <summary>
-/// TRL-76 / §2 #27: Leave is NOT a CR — signed TECH LeaveNotice (no quorum).
+/// Leave is NOT a CR — signed TECH LeaveNotice (no quorum).
 /// Wire body is opaque ciphertext/signature; transport validates shape and invokes verify hooks.
 /// TODO(data-layer): Actual State apply (Status=Left, Role kept for history) lives outside this type.
 /// </summary>
@@ -16,7 +16,7 @@ public sealed record GroupLeaveNoticeEnvelope(
 public enum GroupLeaveNoticeVerifyResult : byte
 {
     Accepted = 0,
-    /// <summary>Owner Leave without prior ChangeOwner — REJECT (§2 #27 / §4.3).</summary>
+    /// <summary>Owner Leave without prior ChangeOwner — REJECT.</summary>
     RejectOwnerWithoutChangeOwner = 1,
     BadSignature = 2,
     UnknownGroup = 3,

@@ -2,7 +2,7 @@ namespace ShortP2P.Client.Groups.Transport;
 
 /// <summary>
 /// Thin transport view of a member for fan-out / catch-up.
-/// TODO(data-layer): replace with Actual State Membership types when TRL data agent lands (TRL-72 leaves).
+/// TODO(data-layer): replace with Actual State Membership types when the data-layer agent lands.
 /// </summary>
 public sealed record GroupMemberTransportSnapshot(
     string NetworkIdShort,
@@ -11,7 +11,7 @@ public sealed record GroupMemberTransportSnapshot(
     bool ServerReachable,
     bool HasUdpEndpoint,
     bool HasBluetoothEndpoint,
-    /// <summary>Known Meshtastic/LoRa unicast address; null = no mesh unicast (§2 #53).</summary>
+    /// <summary>Known Meshtastic/LoRa unicast address; null = no mesh unicast.</summary>
     string? MeshId);
 
 /// <summary>Transport-facing membership status. Full schema owned by data layer.</summary>

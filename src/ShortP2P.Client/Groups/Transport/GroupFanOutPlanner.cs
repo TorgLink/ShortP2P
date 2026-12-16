@@ -4,8 +4,8 @@ using ShortP2P.Client.Services;
 namespace ShortP2P.Client.Groups.Transport;
 
 /// <summary>
-/// TRL-73: GroupSession fan-out planner — who to send to; multi-target put when server path (§2 #38).
-/// Mesh: unicast only to known MeshIds (§2 #53). Does not own Actual State apply engine.
+/// GroupSession fan-out planner — who to send to; one multi-target put when using the server path.
+/// Mesh: unicast only to known MeshIds. Does not own Actual State apply engine.
 /// </summary>
 public static class GroupFanOutPlanner
 {
@@ -98,7 +98,7 @@ public static class GroupFanOutPlanner
             }
         }
 
-        // §2 #38: one put with multi-target list — never N independent server puts from planner
+        // One put with multi-target list — never N independent server puts from planner
         GroupServerMultiTargetPut? serverPut = serverTargets.Count == 0
             ? null
             : new GroupServerMultiTargetPut(serverTargets, retention);

@@ -117,7 +117,7 @@ public class GroupsTransportTests
     [Fact]
     public void CatchUpOrder_ServerFirst_WhenAvailable_ElseUdp()
     {
-        // §2 #40: order is fixed; outbound Mesh / feed class are not API inputs and must not reorder.
+        // Order is fixed; outbound Mesh / feed class are not API inputs and must not reorder.
         var order = GroupCatchUpOrder.ForInbound(serverAvailable: true);
 
         Assert.Equal(

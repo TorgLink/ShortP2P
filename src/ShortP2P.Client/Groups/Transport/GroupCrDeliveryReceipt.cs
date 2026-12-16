@@ -1,7 +1,7 @@
 namespace ShortP2P.Client.Groups.Transport;
 
 /// <summary>
-/// TRL-77 / §2 #39/#41: exactly one CR delivery receipt — first node OR any server.
+/// Exactly one CR delivery receipt — first node OR any server.
 /// Not N member receipts; no per-recipient UI counters.
 /// </summary>
 public enum GroupCrReceiptSource : byte
@@ -57,7 +57,7 @@ public sealed class GroupCrDeliveryReceiptTracker
         }
     }
 
-    /// <summary>UI v1: only a single overall delivered flag — never N-of-M counters (§2 #41).</summary>
+    /// <summary>UI v1: only a single overall delivered flag — never N-of-M counters.</summary>
     public bool HasSingleReceipt(Guid changeRequestId) => TryGet(changeRequestId, out _);
 
     public int Count

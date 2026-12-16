@@ -4,12 +4,12 @@ using ShortP2P.Client.Services;
 namespace ShortP2P.Client.Groups.Transport;
 
 /// <summary>
-/// TRL-74: channel policy matrix for MSG / CR / TECH (§13.3).
-/// Respects Meshtastic binary bans (SHO-31 / ChatWireCodec.IsForbiddenOnMeshtastic) and size limits.
+/// Channel policy matrix for MSG / CR / TECH payloads.
+/// Respects Meshtastic binary bans (<see cref="ChatWireCodec.IsForbiddenOnMeshtastic"/>) and size limits.
 /// </summary>
 public static class GroupChannelPolicy
 {
-    /// <summary>Same cap as <see cref="ChatP2PSession.MaxMeshtasticMessageChars"/> (SHO-29 / TRL-33).</summary>
+    /// <summary>Same cap as <see cref="ChatP2PSession.MaxMeshtasticMessageChars"/>.</summary>
     public const int MaxMeshtasticMessageChars = ChatP2PSession.MaxMeshtasticMessageChars;
 
     /// <summary>Server message API ciphertext cap (MessageLimits.MaxCiphertextBytes).</summary>
@@ -32,7 +32,7 @@ public static class GroupChannelPolicy
         _ => GroupPayloadPlane.Tech
     };
 
-    /// <summary>Default RetentionClass for put tagging (§2 #47 / §14).</summary>
+    /// <summary>Default RetentionClass for put tagging (server TTL).</summary>
     public static GroupRetentionClass DefaultRetentionClass(GroupPayloadKind kind) => kind switch
     {
         GroupPayloadKind.MsgShortText or GroupPayloadKind.MsgLongOrCompressedText
@@ -40,7 +40,7 @@ public static class GroupChannelPolicy
             or GroupPayloadKind.MsgEditOrDeleteCompact or GroupPayloadKind.MsgAttachmentStub
             or GroupPayloadKind.TechCrDeliveryReceipt or GroupPayloadKind.TechAlertCompact
             => GroupRetentionClass.Ephemeral,
-        // LeaveNotice / sender-key / CR / hints — State for catch-up (§14.2)
+        // LeaveNotice / sender-key / CR / hints — State for catch-up
         _ => GroupRetentionClass.State
     };
 
@@ -101,7 +101,7 @@ public static class GroupChannelPolicy
                         $"Meshtastic text/CR/TECH capped at {MaxMeshtasticMessageChars} chars.")
                     : GroupChannelDecision.May(),
 
-            // §2 #39: do not require a separate Mesh receipt when one already exists from node/server
+            // Do not require a separate Mesh receipt when one already exists from node/server
             GroupPayloadKind.TechCrDeliveryReceipt
                 => GroupChannelDecision.MustNot(
                     "Mesh CR receipt not required when node/server receipt exists."),
@@ -111,7 +111,7 @@ public static class GroupChannelPolicy
     }
 
     /// <summary>
-    /// Best outbound channel among those available for this recipient and payload (§13.5).
+    /// Best outbound channel among those available for this recipient and payload.
     /// Preference: Server → Udp → Bluetooth → LoRa (same order as catch-up when Auto).
     /// </summary>
     public static GroupTransportChannel? SelectBestOutboundChannel(
@@ -153,7 +153,7 @@ public static class GroupChannelPolicy
 
     private static IEnumerable<GroupTransportChannel> MeshOnlyCandidates(GroupMemberTransportSnapshot member)
     {
-        // Manual Mesh: outbound restricted; still unicast-only to known MeshId (§2 #53).
+        // Manual Mesh: outbound restricted; still unicast-only to known MeshId.
         if (!string.IsNullOrWhiteSpace(member.MeshId))
             yield return GroupTransportChannel.LoRa;
     }
