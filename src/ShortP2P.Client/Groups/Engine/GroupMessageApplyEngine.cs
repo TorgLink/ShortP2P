@@ -1,3 +1,5 @@
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using ShortP2P.Client.Data;
 using ShortP2P.Client.Groups.Data;
 using ShortP2P.Client.Groups.Models;
@@ -9,11 +11,14 @@ namespace ShortP2P.Client.Groups.Engine;
 /// <summary>MSG contour: signature assumed verified; no quorum. Hard delete supported.</summary>
 public sealed class GroupMessageApplyEngine(
     AppDatabase appDatabase,
-    IGroupActualStateRepository actualState)
+    IGroupActualStateRepository actualState,
+    ILogger<GroupMessageApplyEngine>? logger = null)
 {
     private readonly AppDatabase _db = appDatabase ?? throw new ArgumentNullException(nameof(appDatabase));
     private readonly IGroupActualStateRepository _actualState =
         actualState ?? throw new ArgumentNullException(nameof(actualState));
+    private readonly ILogger<GroupMessageApplyEngine> _logger =
+        logger ?? NullLogger<GroupMessageApplyEngine>.Instance;
 
     public async Task<GroupApplyResult> ApplyAsync(
         int userId,
@@ -74,7 +79,7 @@ public sealed class GroupMessageApplyEngine(
                     return GroupApplyResult.Applied();
 
                 case GroupMsgKind.Delete:
-                    return await ApplyDeleteAsync(conn, userId, state, actor, message, existing, msgId, groupKey)
+                    return await ApplyDeleteAsync(conn, userId, actor, message, existing, msgId, groupKey)
                         .ConfigureAwait(false);
 
                 default:
@@ -83,10 +88,9 @@ public sealed class GroupMessageApplyEngine(
         }).ConfigureAwait(false);
     }
 
-    private static async Task<GroupApplyResult> ApplyDeleteAsync(
+    private async Task<GroupApplyResult> ApplyDeleteAsync(
         SQLite.SQLiteAsyncConnection conn,
         int userId,
-        GroupActualState state,
         GroupMembership? deleter,
         GroupMessage message,
         GroupFeedMessageEntity? existing,
@@ -96,17 +100,9 @@ public sealed class GroupMessageApplyEngine(
         if (deleter is not { Status: GroupMemberStatus.Active })
             return GroupApplyResult.Rejected("Deleter is not Active.");
 
-        var canDeleteOthers = deleter.Role is GroupRole.Owner or GroupRole.Admin;
-
         if (existing == null)
         {
-            // Tombstone when Add never arrived (§8).
-            if (!canDeleteOthers)
-            {
-                // Member may only tombstone messages they claim as author — AuthorNetworkId is deleter here;
-                // without a row we accept Active Member tombstone (own MessageId path).
-            }
-
+            // No local Add yet: insert hard-delete marker (AuthorNetworkId is the claimed deleter/author).
             await conn.InsertAsync(ToEntity(userId, message, msgId, groupKey, hardDeleted: true))
                 .ConfigureAwait(false);
             return GroupApplyResult.Applied();
@@ -115,9 +111,18 @@ public sealed class GroupMessageApplyEngine(
         if (existing.HardDeleted)
             return GroupApplyResult.Duplicate();
 
+        var canDeleteOthers = deleter.Role is GroupRole.Owner or GroupRole.Admin;
         var isOwn = GroupIds.Equal(existing.AuthorNetworkId, message.AuthorNetworkId);
         if (!isOwn && !canDeleteOthers)
+        {
+            _logger.LogWarning(
+                "Rejected unauthorized group message delete: group={GroupId} message={MessageId} actor={ActorNetworkId} author={AuthorNetworkId}",
+                message.GroupId,
+                message.MessageId,
+                message.AuthorNetworkId,
+                existing.AuthorNetworkId);
             return GroupApplyResult.Rejected("No right to delete others' MSG.");
+        }
 
         existing.HardDeleted = true;
         existing.Text = "";
