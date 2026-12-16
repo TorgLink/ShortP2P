@@ -5,7 +5,7 @@ namespace ShortP2P.Client.Groups.Transport;
 /// </summary>
 public enum GroupPayloadPlane : byte
 {
-    Msg = 1,
-    Cr = 2,
+    Message = 1,
+    ChangeRequest = 2,
     Tech = 3
 }

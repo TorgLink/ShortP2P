@@ -20,10 +20,10 @@ public static class GroupChannelPolicy
         GroupPayloadKind.MsgShortText or GroupPayloadKind.MsgLongOrCompressedText
             or GroupPayloadKind.MsgBinaryBody or GroupPayloadKind.MsgTransfer
             or GroupPayloadKind.MsgEditOrDeleteCompact or GroupPayloadKind.MsgAttachmentStub
-            => GroupPayloadPlane.Msg,
+            => GroupPayloadPlane.Message,
         GroupPayloadKind.CrCompact or GroupPayloadKind.CrSnapshotOrAvatarBody
             or GroupPayloadKind.CrQuorumApprove
-            => GroupPayloadPlane.Cr,
+            => GroupPayloadPlane.ChangeRequest,
         GroupPayloadKind.TechCrDeliveryReceipt or GroupPayloadKind.TechLeaveNotice
             or GroupPayloadKind.TechSenderKeyDistribution or GroupPayloadKind.TechKeyOrMembershipHint
             or GroupPayloadKind.TechAlertCompact
