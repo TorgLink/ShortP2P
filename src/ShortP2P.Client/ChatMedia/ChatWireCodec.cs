@@ -30,7 +30,7 @@ public static class ChatWireCodec
         return payload.Length >= Magic.Length && payload.StartsWith(Magic);
     }
 
-    /// <summary>SHO-31: peek framed wire kind after S2P1 magic (false for legacy raw UTF-8).</summary>
+    /// <summary>Peek framed wire kind after S2P1 magic (false for legacy raw UTF-8).</summary>
     public static bool TryGetKind(ReadOnlySpan<byte> payload, out byte kind)
     {
         kind = 0;
@@ -41,13 +41,21 @@ public static class ChatWireCodec
     }
 
     /// <summary>
-    ///     SHO-31: avatar/UserInfo and any blob-carrying ChatWire kinds must not go over Meshtastic/LoRa.
+    ///     Avatar/UserInfo and any blob-carrying ChatWire kinds must not go over Meshtastic/LoRa.
     ///     Text / compressed text / vocab / session probe remain allowed.
     /// </summary>
     public static bool IsForbiddenOnMeshtastic(byte kind) =>
         kind is KindImage or KindFile or KindTransferOffer or KindTransferControl or KindUserInfo;
 
-    /// <summary>Short English label for Meshtastic skip logs (SHO-31).</summary>
+    /// <summary>
+    /// Image, File, Transfer*, UserInfo must not go over Meshtastic/LoRa.
+    /// Used by Groups channel policy and tests.
+    /// </summary>
+    public static bool IsForbiddenOnMeshtastic(ChatWireMessage? message) =>
+        message is ChatWireImage or ChatWireFile or ChatWireTransferOffer or ChatWireTransferControl
+            or ChatWireUserInfo;
+
+    /// <summary>Short English label for Meshtastic skip logs.</summary>
     public static string DescribeForbiddenKind(byte kind) => kind switch
     {
         KindImage => "image",
@@ -200,7 +208,7 @@ public static class ChatWireCodec
     }
 
     /// <summary>
-    ///     TRL-7: push own AboutMe + Avatar to a peer (not shown in chat history).
+    ///     Push own AboutMe + Avatar to a peer (not shown in chat history).
     ///     Layout after kind: aboutLen u16 LE + AboutMe UTF-8 + avatarLen u32 LE + Avatar.
     ///     Oversized avatars are JPEG-compressed to <see cref="PeerProfileLimits.MaxAvatarBytes"/>;
     ///     never raw-truncated (that corrupts the image).
