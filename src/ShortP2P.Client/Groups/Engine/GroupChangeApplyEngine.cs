@@ -246,10 +246,10 @@ public sealed class GroupChangeApplyEngine(
     private static string? PrecheckBan(GroupChangeData data)
     {
         var code = data.BanReason;
-        if (code is BanReasonCode.Unspecified || (byte)code > 15)
+        if (code is BanReasonCode.Unspecified || (byte)code > BanReasonLimits.MaxInclusive)
             return "BanReason 1–15 is required for a new BanMember.";
-        if (data.BanReasonComment is { Length: > 30 })
-            data.BanReasonComment = data.BanReasonComment[..30];
+        if (data.BanReasonComment is { Length: > BanReasonLimits.CommentMaxLength })
+            data.BanReasonComment = data.BanReasonComment[..BanReasonLimits.CommentMaxLength];
         return null;
     }
 
@@ -336,8 +336,7 @@ public sealed class GroupChangeApplyEngine(
                 if (newOwner == null) return "Target missing.";
                 if (newOwner.IsBot) return "Bots cannot be Owner.";
                 var oldOwner = GroupRights.Find(state, state.OwnerNetworkId);
-                if (oldOwner != null)
-                    oldOwner.Role = GroupRole.Member;
+                oldOwner?.Role = GroupRole.Member;
                 foreach (var m in state.Members.Where(m => m.Role == GroupRole.Owner))
                 {
                     if (!GroupIds.Equal(m.NetworkId, newOwner.NetworkId))

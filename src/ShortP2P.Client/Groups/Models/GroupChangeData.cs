@@ -14,7 +14,7 @@ public sealed class GroupChangeData
     public string? AvatarId { get; set; }
     public AttachmentPolicy? AttachmentPolicy { get; set; }
     public BanReasonCode BanReason { get; set; } = BanReasonCode.Unspecified;
-    /// <summary>Optional free text ≤ 30 chars alongside BanReason 1–15.</summary>
+    /// <summary>Optional free text ≤ <see cref="BanReasonLimits.CommentMaxLength"/> chars alongside BanReason 1–15.</summary>
     public string? BanReasonComment { get; set; }
     public Guid? JoinRequestId { get; set; }
 }

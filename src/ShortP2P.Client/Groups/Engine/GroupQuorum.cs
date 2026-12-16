@@ -18,19 +18,29 @@ namespace ShortP2P.Client.Groups.Engine;
 /// </summary>
 public static class GroupQuorum
 {
-    public static readonly TimeSpan ActivityWindow = TimeSpan.FromHours(24);
+    /// <summary>§2 #34: Active humans must have an accepted ping within this window.</summary>
+    public static readonly TimeSpan ActivityWindow = GroupTiming.ActivityAndCrTimeout;
+
+    /// <summary>N = 1..UnanimousMaxN require all N approvals.</summary>
+    public const int UnanimousMaxN = 2;
+
+    /// <summary>N = (UnanimousMaxN+1)..SimpleMajorityMaxN use floor(N/2)+1.</summary>
+    public const int SimpleMajorityMaxN = 7;
+
+    /// <summary>N ≥ SimpleMajorityMaxN+1 use floor(N × ThreeQuartersFraction).</summary>
+    public const double ThreeQuartersFraction = 3.0 / 4.0;
 
     public static int RequiredApprovals(int n)
     {
         if (n <= 0)
             return 0;
-        if (n <= 2)
+        if (n <= UnanimousMaxN)
             return n;
         // 3..7: simple majority
-        if (n <= 7)
+        if (n <= SimpleMajorityMaxN)
             return (n / 2) + 1;
         // 8+: three-quarters (floor)
-        return (int)Math.Floor(n * 0.75);
+        return (int)Math.Floor(n * ThreeQuartersFraction);
     }
 
     /// <summary>

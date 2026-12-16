@@ -325,7 +325,7 @@ public sealed class GroupActualStateRepository(AppDatabase appDatabase) : IGroup
             OwnerNetworkId = g.OwnerNetworkId,
             AttachmentPolicy = GroupJson.DeserializeAttachmentPolicy(g.AttachmentPolicyJson),
             UpdatedUtcTicks = g.UpdatedUtcTicks,
-            Members = members.Select(m => new GroupMembership
+            Members = [.. members.Select(m => new GroupMembership
             {
                 GroupId = GroupIds.ParseGuid(m.GroupId),
                 NetworkId = m.NetworkId,
@@ -336,13 +336,15 @@ public sealed class GroupActualStateRepository(AppDatabase appDatabase) : IGroup
                 IsBot = m.IsBot,
                 Role = (GroupRole)m.Role,
                 Status = (GroupMemberStatus)m.Status
-            }).ToList()
+            })]
         };
 
     internal static string? ClipBanComment(string? comment)
     {
         if (string.IsNullOrEmpty(comment))
             return comment;
-        return comment.Length <= 30 ? comment : comment[..30];
+        return comment.Length <= BanReasonLimits.CommentMaxLength
+            ? comment
+            : comment[..BanReasonLimits.CommentMaxLength];
     }
 }

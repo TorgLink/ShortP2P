@@ -236,7 +236,7 @@ public class GroupChangeApplyEngineTests : IDisposable
     {
         var gid = Guid.NewGuid();
         await _engine.CreateGroupAsync(1, gid, "owner1", "fp", "G");
-        var created = DateTime.UtcNow.AddHours(-25);
+        var created = DateTime.UtcNow.AddHours(-(GroupTiming.ActivityAndCrTimeoutHours + 1));
         var result = await _engine.IngestChangeRequestAsync(1, new GroupChangeRequest
         {
             ChangeRequestId = Guid.NewGuid(),

@@ -13,6 +13,9 @@ namespace ShortP2P.Client.Groups.Snapshot;
 /// </summary>
 public static class GroupActualStateSnapshotCodec
 {
+    /// <summary>Initial capacity for the canonical dump builder (4 KiB).</summary>
+    public const int CanonicalDumpBuilderCapacity = 4 * 1024;
+
     public static GroupActualStateSnapshot BuildDump(
         GroupActualState state,
         DateTime snapshotUtc,
@@ -56,7 +59,7 @@ public static class GroupActualStateSnapshotCodec
     public static byte[] CanonicalBytes(GroupActualStateSnapshot snapshot)
     {
         Require.NotNull(snapshot);
-        var sb = new StringBuilder(4096);
+        var sb = new StringBuilder(CanonicalDumpBuilderCapacity);
         sb.Append("v1\n");
         sb.Append(GroupIds.GuidKey(snapshot.GroupId)).Append('\n');
         sb.Append(snapshot.Name).Append('\n');

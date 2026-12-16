@@ -1,5 +1,6 @@
 using ShortP2P.Client.Data;
 using ShortP2P.Client.Groups.Data;
+using ShortP2P.Client.Groups.Models;
 
 namespace ShortP2P.Client.Groups.Persistence;
 
@@ -24,7 +25,7 @@ public interface IGroupPingActivityStore
 
 public sealed class GroupPingActivityStore(AppDatabase appDatabase) : IGroupPingActivityStore
 {
-    public static readonly TimeSpan DefaultActivityWindow = TimeSpan.FromHours(24);
+    public static readonly TimeSpan DefaultActivityWindow = GroupTiming.ActivityAndCrTimeout;
 
     private readonly AppDatabase _db = appDatabase ?? throw new ArgumentNullException(nameof(appDatabase));
 

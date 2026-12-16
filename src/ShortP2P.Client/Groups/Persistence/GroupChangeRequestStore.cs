@@ -26,7 +26,7 @@ public interface IGroupChangeRequestStore
 
 public sealed class GroupChangeRequestStore(AppDatabase appDatabase) : IGroupChangeRequestStore
 {
-    public static readonly TimeSpan DefaultCrTimeout = TimeSpan.FromHours(24);
+    public static readonly TimeSpan DefaultCrTimeout = GroupTiming.ActivityAndCrTimeout;
 
     private readonly AppDatabase _db = appDatabase ?? throw new ArgumentNullException(nameof(appDatabase));
 

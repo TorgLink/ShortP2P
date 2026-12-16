@@ -16,7 +16,7 @@ public class GroupQuorumTests
     [InlineData(5, 3)]
     [InlineData(6, 4)]
     [InlineData(7, 4)]
-    // ≥8: floor(N×0.75)
+    // ≥8: floor(N×ThreeQuartersFraction)
     [InlineData(8, 6)]
     [InlineData(9, 6)]
     [InlineData(10, 7)]

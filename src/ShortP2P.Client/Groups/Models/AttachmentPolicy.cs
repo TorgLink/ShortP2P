@@ -1,12 +1,21 @@
 namespace ShortP2P.Client.Groups.Models;
 
-/// <summary>Owner-controlled attachment toggles and max sizes for a group.</summary>
+/// <summary>Owner-controlled attachment toggles and max sizes for a group (§2 #17 / §6.3a).</summary>
 public sealed class AttachmentPolicy
 {
+    /// <summary>Default photo cap: 100 KiB.</summary>
     public const int DefaultMaxPhotoBytes = 100 * 1024;
+
+    /// <summary>Default video cap: 1 MiB.</summary>
     public const int DefaultMaxVideoBytes = 1 * 1024 * 1024;
+
+    /// <summary>Default documents/other binary cap: 5 MiB.</summary>
     public const int DefaultMaxOtherBinaryBytes = 5 * 1024 * 1024;
-    /// <summary>90 KiB — 1 min Economy OGG Opus measurement rounded up to 10 KiB.</summary>
+
+    /// <summary>
+    /// Default voice cap: 90 KiB (92 160 B) — 1 min Economy OGG Opus @ ~12 kbit/s,
+    /// Concentus measurement rounded up to 10 KiB.
+    /// </summary>
     public const int DefaultMaxVoiceBytes = 90 * 1024;
 
     public bool AllowPhoto { get; set; } = true;
