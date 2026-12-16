@@ -10,10 +10,16 @@ public class GroupQuorumTests
     [InlineData(0, 0)]
     [InlineData(1, 1)]
     [InlineData(2, 2)]
+    // 3..7: simple majority floor(N/2)+1
     [InlineData(3, 2)]
     [InlineData(4, 3)]
     [InlineData(5, 3)]
+    [InlineData(6, 4)]
+    [InlineData(7, 4)]
+    // ≥8: floor(N×0.75)
     [InlineData(8, 6)]
+    [InlineData(9, 6)]
+    [InlineData(10, 7)]
     public void RequiredApprovals_matches_spec(int n, int expected) =>
         Assert.Equal(expected, GroupQuorum.RequiredApprovals(n));
 

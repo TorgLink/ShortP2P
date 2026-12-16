@@ -5,8 +5,16 @@ using ShortP2P.Client.Groups.Wire;
 namespace ShortP2P.Client.Groups.Engine;
 
 /// <summary>
-/// Quorum rules (§5): N = human Active NetworkIds with ≥1 accepted ping in last 24h, excluding initiator and bots.
-/// N=0 → auto; N=1|2 → 100%; N≥3 → floor(N×0.75). Votes from non-N members still count if timely.
+/// Quorum threshold from denominator N: Active human NetworkIds with at least one accepted ping
+/// in the last 24 hours, excluding the initiator and bots.
+/// Threshold by N:
+/// <list type="bullet">
+/// <item><description>N = 0 → auto-confirm (0 approvals required)</description></item>
+/// <item><description>N = 1 or 2 → 100% (N approvals required)</description></item>
+/// <item><description>N = 3..7 inclusive → simple majority floor(N/2)+1</description></item>
+/// <item><description>N ≥ 8 → floor(N × 0.75)</description></item>
+/// </list>
+/// A timely vote from an Active human who is not in N still counts toward the threshold.
 /// </summary>
 public static class GroupQuorum
 {
@@ -18,6 +26,10 @@ public static class GroupQuorum
             return 0;
         if (n <= 2)
             return n;
+        // 3..7: simple majority
+        if (n <= 7)
+            return (n / 2) + 1;
+        // 8+: three-quarters (floor)
         return (int)Math.Floor(n * 0.75);
     }
 
