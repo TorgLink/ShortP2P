@@ -22,7 +22,8 @@ public sealed class InMemoryMessageRepository(InMemoryMessengerStore store) : IM
         CancellationToken cancellationToken = default)
     {
         var list = store.Messages.Values
-            .Where(m => string.Equals(m.TgtNetworkId, tgtNetworkId, StringComparison.Ordinal))
+            .Where(m => m.ResolveTargetNetworkIds()
+                .Any(id => string.Equals(id, tgtNetworkId, StringComparison.Ordinal)))
             .OrderBy(m => m.CreatedUtc)
             .ToArray();
         return Task.FromResult<IReadOnlyList<Message>>(list);
@@ -48,4 +49,25 @@ public sealed class InMemoryMessageRepository(InMemoryMessengerStore store) : IM
             .ToArray();
         return RemoveByIdsAsync(ids, cancellationToken);
     }
+
+    public Task RemoveExpiredByRetentionAsync(
+        DateTime stateCutoffUtc,
+        DateTime ephemeralCutoffUtc,
+        CancellationToken cancellationToken = default)
+    {
+        var ids = store.Messages.Values
+            .Where(m => IsExpired(m.RetentionClass, m.CreatedUtc, stateCutoffUtc, ephemeralCutoffUtc))
+            .Select(m => m.MessageId)
+            .ToArray();
+        return RemoveByIdsAsync(ids, cancellationToken);
+    }
+
+    private static bool IsExpired(
+        RetentionClass retentionClass,
+        DateTime createdUtc,
+        DateTime stateCutoffUtc,
+        DateTime ephemeralCutoffUtc) =>
+        retentionClass == RetentionClass.Ephemeral
+            ? createdUtc < ephemeralCutoffUtc
+            : createdUtc < stateCutoffUtc;
 }

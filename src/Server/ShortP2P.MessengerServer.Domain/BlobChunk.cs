@@ -18,4 +18,7 @@ public sealed class BlobChunk
     public required byte[] Ciphertext { get; init; }
 
     public required DateTime CreatedUtc { get; init; }
+
+    /// <summary>Same retention class as the parent blob body; missing defaults to State.</summary>
+    public RetentionClass RetentionClass { get; init; } = RetentionClass.State;
 }

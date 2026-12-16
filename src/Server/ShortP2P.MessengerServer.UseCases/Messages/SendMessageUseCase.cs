@@ -1,6 +1,7 @@
 using ShortP2P.MessengerServer.Domain;
 using ShortP2P.MessengerServer.UseCases.Abstractions;
 using ShortP2P.MessengerServer.UseCases.Inbox;
+using ShortP2P.MessengerServer.UseCases.Retention;
 
 namespace ShortP2P.MessengerServer.UseCases.Messages;
 
@@ -15,14 +16,20 @@ public sealed class SendMessageUseCase(
     {
         var raw = command.Message ?? throw UseCaseException.Validation("Message is required.");
 
+        var targets = NormalizeTargets(raw);
+        if (targets.Count == 0)
+            throw UseCaseException.Validation("At least one tgtNetworkId is required.");
+
         var message = new Message
         {
             MessageId = raw.MessageId.Trim(),
             SrcNetworkId = raw.SrcNetworkId.Trim(),
-            TgtNetworkId = raw.TgtNetworkId.Trim(),
+            TgtNetworkId = targets[0],
+            TgtNetworkIds = targets,
             CreatedUtc = raw.CreatedUtc,
             UpdatedUtc = raw.UpdatedUtc,
-            EncryptedDataBase64 = raw.EncryptedDataBase64.Trim()
+            EncryptedDataBase64 = raw.EncryptedDataBase64.Trim(),
+            RetentionClass = RetentionPolicy.Normalize(raw.RetentionClass)
         };
 
         StorageAccess.EnsureAnyStoreEnabled(options);
@@ -63,6 +70,31 @@ public sealed class SendMessageUseCase(
             throw UseCaseException.Unavailable("Failed to store message: cache and repository are unavailable.");
 
         await fanout.FanOutMessageAsync(message, cancellationToken).ConfigureAwait(false);
-        inboxWait.Notify(message.TgtNetworkId);
+        foreach (var tgt in targets)
+            inboxWait.Notify(tgt);
+    }
+
+    private static IReadOnlyList<string> NormalizeTargets(Message raw)
+    {
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        var ordered = new List<string>();
+
+        void Add(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+                return;
+            var trimmed = value.Trim();
+            if (set.Add(trimmed))
+                ordered.Add(trimmed);
+        }
+
+        if (raw.TgtNetworkIds is { Count: > 0 })
+        {
+            foreach (var id in raw.TgtNetworkIds)
+                Add(id);
+        }
+
+        Add(raw.TgtNetworkId);
+        return ordered;
     }
 }

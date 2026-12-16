@@ -74,9 +74,12 @@ public sealed class MessengerDbContext(DbContextOptions<MessengerDbContext> opti
             e.Property(x => x.MessageId).HasMaxLength(128);
             e.Property(x => x.SrcNetworkId).HasMaxLength(64);
             e.Property(x => x.TgtNetworkId).HasMaxLength(64);
+            e.Property(x => x.TgtNetworkIds).HasColumnType("jsonb");
+            e.Property(x => x.RetentionClassCode).HasDefaultValue((byte)0);
             e.HasIndex(x => x.TgtNetworkId);
             e.HasIndex(x => x.SrcNetworkId);
             e.HasIndex(x => x.CreatedUtc);
+            e.HasIndex(x => new { x.RetentionClassCode, x.CreatedUtc });
         });
 
         modelBuilder.Entity<MessageInboxRecord>(e =>
@@ -104,8 +107,10 @@ public sealed class MessengerDbContext(DbContextOptions<MessengerDbContext> opti
             e.Property(x => x.SrcNetworkId).HasMaxLength(64);
             e.Property(x => x.TgtNetworkId).HasMaxLength(64);
             e.Property(x => x.Ciphertext).HasColumnType("bytea");
+            e.Property(x => x.RetentionClassCode).HasDefaultValue((byte)0);
             e.HasIndex(x => x.CreatedUtc);
             e.HasIndex(x => x.TgtNetworkId);
+            e.HasIndex(x => new { x.RetentionClassCode, x.CreatedUtc });
         });
 
         modelBuilder.Entity<BlobChunkRecord>(e =>
@@ -116,7 +121,9 @@ public sealed class MessengerDbContext(DbContextOptions<MessengerDbContext> opti
             e.Property(x => x.SrcNetworkId).HasMaxLength(64);
             e.Property(x => x.TgtNetworkId).HasMaxLength(64);
             e.Property(x => x.Ciphertext).HasColumnType("bytea");
+            e.Property(x => x.RetentionClassCode).HasDefaultValue((byte)0);
             e.HasIndex(x => x.CreatedUtc);
+            e.HasIndex(x => new { x.RetentionClassCode, x.CreatedUtc });
         });
 
         modelBuilder.Entity<BotToClientMessageRecord>(e =>

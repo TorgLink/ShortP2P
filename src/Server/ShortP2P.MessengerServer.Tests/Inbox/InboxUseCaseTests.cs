@@ -69,9 +69,20 @@ public class DeviceFanoutServiceTests
     {
         var h = new TestHarness();
         h.InboxOptions.MessageRetention = TimeSpan.FromMinutes(1);
+        h.InboxOptions.EphemeralRetention = TimeSpan.FromMinutes(1);
         var old = TestHarness.T0.AddHours(-2);
-        h.Stores.Messages["m-old"] = TestHarness.NewMessage("m-old", "alice", "bob", old);
-        await h.Stores.MessageCache.AddAsync(TestHarness.NewMessage("m-old", "alice", "bob", old));
+        var oldMessage = new Message
+        {
+            MessageId = "m-old",
+            SrcNetworkId = "alice",
+            TgtNetworkId = "bob",
+            CreatedUtc = old,
+            UpdatedUtc = old,
+            EncryptedDataBase64 = "Y2lwaGVy",
+            RetentionClass = RetentionClass.Ephemeral
+        };
+        h.Stores.Messages["m-old"] = oldMessage;
+        await h.Stores.MessageCache.AddAsync(oldMessage);
         h.Stores.ChatRequests["r-old"] = new ChatRequest
         {
             RequestId = "r-old",

@@ -36,4 +36,18 @@ public sealed class PostgresBlobRepository(MessengerDbContext db) : IBlobReposit
             .ExecuteDeleteAsync(cancellationToken)
             .ConfigureAwait(false);
     }
+
+    public async Task RemoveExpiredByRetentionAsync(
+        DateTime stateCutoffUtc,
+        DateTime ephemeralCutoffUtc,
+        CancellationToken cancellationToken = default)
+    {
+        var ephemeral = (byte)RetentionClass.Ephemeral;
+        await db.Blobs
+            .Where(x =>
+                (x.RetentionClassCode == ephemeral && x.CreatedUtc < ephemeralCutoffUtc) ||
+                (x.RetentionClassCode != ephemeral && x.CreatedUtc < stateCutoffUtc))
+            .ExecuteDeleteAsync(cancellationToken)
+            .ConfigureAwait(false);
+    }
 }

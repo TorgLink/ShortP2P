@@ -11,6 +11,9 @@ public static class BlobLimits
 
     public const string TargetNetworkIdHeader = "X-ShortP2P-Target-NetworkId";
 
+    /// <summary>Optional RetentionClass header: 0=State, 1=Ephemeral. Feed blobs default to Ephemeral.</summary>
+    public const string RetentionClassHeader = "X-ShortP2P-RetentionClass";
+
     public static string BlobById(string blobId)
     {
         Require.NotNullOrWhiteSpace(blobId);

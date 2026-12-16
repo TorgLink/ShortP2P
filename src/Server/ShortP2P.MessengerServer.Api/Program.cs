@@ -30,6 +30,8 @@ builder.Services.Configure<MessengerInboxOptions>(
     builder.Configuration.GetSection(MessengerInboxOptions.Section));
 builder.Services.Configure<BotRateLimitOptions>(
     builder.Configuration.GetSection(BotRateLimitOptions.Section));
+builder.Services.Configure<ClientRateLimitOptions>(
+    builder.Configuration.GetSection(ClientRateLimitOptions.Section));
 
 builder.Services.AddPersistence(builder.Configuration);
 builder.Services.AddHostPowersLiteDb(builder.Configuration);
@@ -45,11 +47,13 @@ builder.Services.AddMessengerUseCases();
 builder.Services.AddMessengerFluentValidation();
 builder.Services.AddMessengerSwagger();
 builder.Services.AddScoped<PresenceTouchFilter>();
+builder.Services.AddScoped<ClientRateLimitFilter>();
 builder.Services.AddSingleton<JsonBodyContentTypeFilter>();
 builder.Services.AddControllers(options =>
 {
     options.Filters.AddService<FluentValidationFilter>();
     options.Filters.AddService<PresenceTouchFilter>();
+    options.Filters.AddService<ClientRateLimitFilter>();
     options.Filters.AddService<JsonBodyContentTypeFilter>();
 }).AddJsonOptions(o =>
 {

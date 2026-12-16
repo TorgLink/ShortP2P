@@ -33,4 +33,27 @@ public sealed class InMemoryBlobRepository(InMemoryMessengerStore store) : IBlob
 
         return Task.CompletedTask;
     }
+
+    public Task RemoveExpiredByRetentionAsync(
+        DateTime stateCutoffUtc,
+        DateTime ephemeralCutoffUtc,
+        CancellationToken cancellationToken = default)
+    {
+        foreach (var id in store.Blobs.Values
+                     .Where(b => IsExpired(b.RetentionClass, b.CreatedUtc, stateCutoffUtc, ephemeralCutoffUtc))
+                     .Select(b => b.BlobId)
+                     .ToArray())
+            store.Blobs.TryRemove(id, out _);
+
+        return Task.CompletedTask;
+    }
+
+    private static bool IsExpired(
+        RetentionClass retentionClass,
+        DateTime createdUtc,
+        DateTime stateCutoffUtc,
+        DateTime ephemeralCutoffUtc) =>
+        retentionClass == RetentionClass.Ephemeral
+            ? createdUtc < ephemeralCutoffUtc
+            : createdUtc < stateCutoffUtc;
 }

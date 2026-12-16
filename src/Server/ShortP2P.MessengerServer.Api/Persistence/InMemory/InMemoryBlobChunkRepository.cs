@@ -56,4 +56,26 @@ public sealed class InMemoryBlobChunkRepository(InMemoryMessengerStore store) : 
             store.BlobChunks.TryRemove(key, out _);
         return Task.CompletedTask;
     }
+
+    public Task RemoveExpiredByRetentionAsync(
+        DateTime stateCutoffUtc,
+        DateTime ephemeralCutoffUtc,
+        CancellationToken cancellationToken = default)
+    {
+        foreach (var key in store.BlobChunks
+                     .Where(p => IsExpired(p.Value.RetentionClass, p.Value.CreatedUtc, stateCutoffUtc, ephemeralCutoffUtc))
+                     .Select(p => p.Key)
+                     .ToArray())
+            store.BlobChunks.TryRemove(key, out _);
+        return Task.CompletedTask;
+    }
+
+    private static bool IsExpired(
+        RetentionClass retentionClass,
+        DateTime createdUtc,
+        DateTime stateCutoffUtc,
+        DateTime ephemeralCutoffUtc) =>
+        retentionClass == RetentionClass.Ephemeral
+            ? createdUtc < ephemeralCutoffUtc
+            : createdUtc < stateCutoffUtc;
 }

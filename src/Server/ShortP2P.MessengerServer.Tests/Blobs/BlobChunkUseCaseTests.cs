@@ -258,6 +258,12 @@ public class BlobChunkUseCaseTests
 
         public Task RemoveOlderThanAsync(DateTime cutoffUtc, CancellationToken cancellationToken = default) =>
             Task.CompletedTask;
+
+        public Task RemoveExpiredByRetentionAsync(
+            DateTime stateCutoffUtc,
+            DateTime ephemeralCutoffUtc,
+            CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
     }
 
     private sealed class MemoryBotToClient : IBotToClientMessageRepository

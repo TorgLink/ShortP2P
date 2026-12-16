@@ -20,6 +20,8 @@ public sealed class BlobChunkRecord
 
     public DateTime CreatedUtc { get; set; }
 
+    public byte RetentionClassCode { get; set; }
+
     public BlobChunk ToDomain() => new()
     {
         BlobId = BlobId,
@@ -29,7 +31,8 @@ public sealed class BlobChunkRecord
         TotalChunks = TotalChunks,
         TotalBytes = TotalBytes,
         Ciphertext = Ciphertext,
-        CreatedUtc = CreatedUtc
+        CreatedUtc = CreatedUtc,
+        RetentionClass = (RetentionClass)RetentionClassCode
     };
 
     public static BlobChunkRecord FromDomain(BlobChunk chunk) => new()
@@ -41,6 +44,7 @@ public sealed class BlobChunkRecord
         TotalChunks = chunk.TotalChunks,
         TotalBytes = chunk.TotalBytes,
         Ciphertext = chunk.Ciphertext,
-        CreatedUtc = chunk.CreatedUtc
+        CreatedUtc = chunk.CreatedUtc,
+        RetentionClassCode = (byte)chunk.RetentionClass
     };
 }

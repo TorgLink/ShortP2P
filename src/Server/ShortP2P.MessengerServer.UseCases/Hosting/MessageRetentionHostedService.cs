@@ -6,7 +6,10 @@ using ShortP2P.MessengerServer.UseCases.Abstractions;
 
 namespace ShortP2P.MessengerServer.UseCases.Hosting;
 
-/// <summary>Purges messages, chat requests and blobs older than <see cref="MessengerInboxOptions.MessageRetention"/>.</summary>
+/// <summary>
+/// Purges store-and-forward bodies by RetentionClass (State / Ephemeral) and legacy MessageRetention
+/// for chat requests / bot relay. Never reads ciphertext.
+/// </summary>
 public sealed class MessageRetentionHostedService(
     IServiceScopeFactory scopeFactory,
     IOptions<MessengerInboxOptions> inboxOptions,
@@ -45,33 +48,54 @@ public sealed class MessageRetentionHostedService(
 
     private async Task PurgeOnceAsync(CancellationToken cancellationToken)
     {
-        var cutoff = clock.UtcNow - inboxOptions.Value.MessageRetention;
+        var opts = inboxOptions.Value;
+        var now = clock.UtcNow;
+        var legacyCutoff = now - opts.MessageRetention;
+        var stateCutoff = now - opts.StateRetention;
+        var ephemeralCutoff = now - opts.EphemeralRetention;
+
         await using var scope = scopeFactory.CreateAsyncScope();
         var messages = scope.ServiceProvider.GetService<IMessageRepository>();
         var chatRequests = scope.ServiceProvider.GetService<IChatRequestRepository>();
         var blobs = scope.ServiceProvider.GetService<IBlobRepository>();
 
         if (messages is not null)
-            await messages.RemoveOlderThanAsync(cutoff, cancellationToken).ConfigureAwait(false);
+        {
+            await messages
+                .RemoveExpiredByRetentionAsync(stateCutoff, ephemeralCutoff, cancellationToken)
+                .ConfigureAwait(false);
+        }
 
         if (chatRequests is not null)
-            await chatRequests.RemoveOlderThanAsync(cutoff, cancellationToken).ConfigureAwait(false);
+            await chatRequests.RemoveOlderThanAsync(legacyCutoff, cancellationToken).ConfigureAwait(false);
 
         if (blobs is not null)
-            await blobs.RemoveOlderThanAsync(cutoff, cancellationToken).ConfigureAwait(false);
+        {
+            await blobs
+                .RemoveExpiredByRetentionAsync(stateCutoff, ephemeralCutoff, cancellationToken)
+                .ConfigureAwait(false);
+        }
 
         var blobChunks = scope.ServiceProvider.GetService<IBlobChunkRepository>();
         if (blobChunks is not null)
-            await blobChunks.RemoveOlderThanAsync(cutoff, cancellationToken).ConfigureAwait(false);
+        {
+            await blobChunks
+                .RemoveExpiredByRetentionAsync(stateCutoff, ephemeralCutoff, cancellationToken)
+                .ConfigureAwait(false);
+        }
 
         var botToClient = scope.ServiceProvider.GetService<IBotToClientMessageRepository>();
         if (botToClient is not null)
-            await botToClient.RemoveOlderThanAsync(cutoff, cancellationToken).ConfigureAwait(false);
+            await botToClient.RemoveOlderThanAsync(legacyCutoff, cancellationToken).ConfigureAwait(false);
 
         var clientToBot = scope.ServiceProvider.GetService<IClientToBotMessageRepository>();
         if (clientToBot is not null)
-            await clientToBot.RemoveOlderThanAsync(cutoff, cancellationToken).ConfigureAwait(false);
+            await clientToBot.RemoveOlderThanAsync(legacyCutoff, cancellationToken).ConfigureAwait(false);
 
-        logger.LogDebug("Retention purge completed for cutoff {CutoffUtc:o}.", cutoff);
+        logger.LogDebug(
+            "Retention purge completed. StateCutoff={StateCutoff:o}, EphemeralCutoff={EphemeralCutoff:o}, LegacyCutoff={LegacyCutoff:o}.",
+            stateCutoff,
+            ephemeralCutoff,
+            legacyCutoff);
     }
 }

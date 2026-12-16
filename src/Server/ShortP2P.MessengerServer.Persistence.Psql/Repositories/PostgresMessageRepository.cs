@@ -7,6 +7,8 @@ namespace ShortP2P.MessengerServer.Persistence.Psql.Repositories;
 
 public sealed class PostgresMessageRepository(MessengerDbContext db) : IMessageRepository
 {
+    private static readonly byte EphemeralCode = (byte)RetentionClass.Ephemeral;
+
     public async Task<Message?> FindByIdAsync(string messageId, CancellationToken cancellationToken = default)
     {
         var row = await db.Messages.AsNoTracking()
@@ -26,7 +28,9 @@ public sealed class PostgresMessageRepository(MessengerDbContext db) : IMessageR
         CancellationToken cancellationToken = default)
     {
         var rows = await db.Messages.AsNoTracking()
-            .Where(x => x.TgtNetworkId == tgtNetworkId)
+            .Where(x =>
+                x.TgtNetworkId == tgtNetworkId ||
+                x.TgtNetworkIds.Contains(tgtNetworkId))
             .OrderBy(x => x.CreatedUtc)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
@@ -52,6 +56,25 @@ public sealed class PostgresMessageRepository(MessengerDbContext db) : IMessageR
     {
         var ids = await db.Messages.AsNoTracking()
             .Where(x => x.CreatedUtc < cutoffUtc)
+            .Select(x => x.MessageId)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        if (ids.Count == 0)
+            return;
+
+        await RemoveByIdsAsync(ids, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task RemoveExpiredByRetentionAsync(
+        DateTime stateCutoffUtc,
+        DateTime ephemeralCutoffUtc,
+        CancellationToken cancellationToken = default)
+    {
+        var ids = await db.Messages.AsNoTracking()
+            .Where(x =>
+                (x.RetentionClassCode == EphemeralCode && x.CreatedUtc < ephemeralCutoffUtc) ||
+                (x.RetentionClassCode != EphemeralCode && x.CreatedUtc < stateCutoffUtc))
             .Select(x => x.MessageId)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);

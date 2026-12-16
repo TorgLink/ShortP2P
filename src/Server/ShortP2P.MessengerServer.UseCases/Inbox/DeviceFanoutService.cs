@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Options;
 using ShortP2P.MessengerServer.Domain;
 using ShortP2P.MessengerServer.UseCases.Abstractions;
+using ShortP2P.MessengerServer.UseCases.Retention;
 
 namespace ShortP2P.MessengerServer.UseCases.Inbox;
 
@@ -25,9 +26,15 @@ public sealed class DeviceFanoutService(
 
     public async Task FanOutMessageAsync(Message message, CancellationToken cancellationToken = default)
     {
-        var devices = await GetKnownDeviceIdsAsync(message.TgtNetworkId, cancellationToken).ConfigureAwait(false);
-        foreach (var deviceId in devices)
-            await AddMessageInboxIfMissingAsync(message, deviceId, cancellationToken).ConfigureAwait(false);
+        foreach (var networkId in message.ResolveTargetNetworkIds())
+        {
+            var devices = await GetKnownDeviceIdsAsync(networkId, cancellationToken).ConfigureAwait(false);
+            foreach (var deviceId in devices)
+            {
+                await AddMessageInboxIfMissingAsync(message, networkId, deviceId, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
     }
 
     public async Task FanOutChatRequestAsync(ChatRequest request, CancellationToken cancellationToken = default)
@@ -47,7 +54,9 @@ public sealed class DeviceFanoutService(
     {
         var net = networkId.Trim();
         var dev = deviceId.Trim();
-        var cutoff = clock.UtcNow - inboxOptions.Value.MessageRetention;
+        var now = clock.UtcNow;
+        var opts = inboxOptions.Value;
+        var legacyCutoff = now - opts.MessageRetention;
 
         IReadOnlyList<Message> pendingMessages = [];
         if (cacheOptions.CacheEnabled)
@@ -66,9 +75,9 @@ public sealed class DeviceFanoutService(
 
         foreach (var message in pendingMessages)
         {
-            if (message.CreatedUtc < cutoff)
+            if (!RetentionPolicy.IsWithinRetention(message, now, opts))
                 continue;
-            await AddMessageInboxIfMissingAsync(message, dev, cancellationToken).ConfigureAwait(false);
+            await AddMessageInboxIfMissingAsync(message, net, dev, cancellationToken).ConfigureAwait(false);
         }
 
         var pendingRequests = await chatRequests
@@ -77,7 +86,7 @@ public sealed class DeviceFanoutService(
 
         foreach (var request in pendingRequests)
         {
-            if (request.CreatedAtUtc < cutoff)
+            if (request.CreatedAtUtc < legacyCutoff)
                 continue;
             await AddChatRequestInboxIfMissingAsync(request, dev, cancellationToken).ConfigureAwait(false);
         }
@@ -85,13 +94,14 @@ public sealed class DeviceFanoutService(
 
     private async Task AddMessageInboxIfMissingAsync(
         Message message,
+        string tgtNetworkId,
         string deviceId,
         CancellationToken cancellationToken)
     {
         var entry = new MessageInboxEntry
         {
             MessageId = message.MessageId,
-            TgtNetworkId = message.TgtNetworkId,
+            TgtNetworkId = tgtNetworkId,
             DeviceId = deviceId
         };
 
