@@ -1204,6 +1204,16 @@ public sealed class MessengerServerManager : IAsyncDisposable
         if (!AllowsTraffic(entity))
             return;
 
+        // Do not burn RPM or mark the server inactive while cooloff is active.
+        if (IsClientRateLimited(entity.Id))
+        {
+            _logger.LogDebug(
+                "Skip ping for {BaseUrl}: client rate-limit cooloff {Delay}",
+                entity.BaseUrl,
+                GetClientRateLimitDelay(entity.Id));
+            return;
+        }
+
         var connection = await GetOrCreateConnectionAsync(entity, cancellationToken).ConfigureAwait(false);
         if (!AllowsTraffic(connection))
             return;
@@ -1223,6 +1233,16 @@ public sealed class MessengerServerManager : IAsyncDisposable
         }
         catch (Exception pingEx)
         {
+            if (IsClientRateLimitException(pingEx))
+            {
+                RecordClientRateLimit(entity.Id);
+                _logger.LogWarning(
+                    pingEx,
+                    "Ping rate-limited for {BaseUrl}; keeping server active (cooloff, not inactive)",
+                    entity.BaseUrl);
+                return;
+            }
+
             _logger.LogWarning(pingEx, "Ping failed for {BaseUrl}", entity.BaseUrl);
         }
 

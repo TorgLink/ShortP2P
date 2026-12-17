@@ -32,10 +32,12 @@ public sealed class MessengerServerRankStats
     public bool IsClientRateLimited(DateTime utcNow) =>
         RateLimitedUntilUtc is { } until && utcNow < until;
 
-    /// <summary>True until several consecutive tracked requests fail, and not in rate-limit cooloff.</summary>
-    public bool IsAvailable =>
-        ConsecutiveFailures < UnavailableAfterFailures &&
-        !IsClientRateLimited(DateTime.UtcNow);
+    /// <summary>
+    /// True until several consecutive tracked requests fail.
+    /// Rate-limit cooloff is separate (<see cref="IsClientRateLimited"/>): throttling must not
+    /// look like the server vanished from the available list / header Connected state.
+    /// </summary>
+    public bool IsAvailable => ConsecutiveFailures < UnavailableAfterFailures;
 }
 
 /// <summary>

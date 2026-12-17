@@ -62,18 +62,17 @@ public class ClientRateLimitBackoffTests
     }
 
     [Fact]
-    public void RankStats_IsAvailable_false_while_cooloff_active()
+    public void RankStats_IsAvailable_ignores_rate_limit_cooloff()
     {
         var stats = new MessengerServerRankStats
         {
             RateLimitedUntilUtc = DateTime.UtcNow.AddSeconds(30)
         };
         Assert.True(stats.IsClientRateLimited(DateTime.UtcNow));
-        Assert.False(stats.IsAvailable);
+        Assert.True(stats.IsAvailable, "cooloff must not drop the server from the available list");
 
-        stats.RateLimitedUntilUtc = DateTime.UtcNow.AddSeconds(-1);
-        Assert.False(stats.IsClientRateLimited(DateTime.UtcNow));
-        Assert.True(stats.IsAvailable);
+        stats.ConsecutiveFailures = MessengerServerRankStats.UnavailableAfterFailures;
+        Assert.False(stats.IsAvailable);
     }
 
     [Fact]
