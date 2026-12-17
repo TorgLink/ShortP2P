@@ -11,7 +11,11 @@ namespace ShortP2P.Client.Services;
 /// <summary>Sends a GroupInvite (0x34) frame to a known contact over the UDP invite port.</summary>
 public static class GroupInviteSender
 {
-    public static async Task SendToChatAsync(
+    /// <summary>
+    /// Tries UDP / host-transport delivery. Returns <c>false</c> when the peer has no usable IP
+    /// (caller may fall back to messenger server). Throws only on unexpected send failures.
+    /// </summary>
+    public static async Task<bool> TrySendToChatAsync(
         ChatEntity peerChat,
         byte[] frame,
         IUdpTransportFactory udpFactory,
@@ -31,21 +35,19 @@ public static class GroupInviteSender
             if (hostTransport != null)
             {
                 await hostTransport.SendAsync(frame, dest, cancellationToken).ConfigureAwait(false);
-                return;
+                return true;
             }
         }
 
-        var host = PeerHostList.PrimaryHost(peerChat.PeerHost);
-        if (string.IsNullOrWhiteSpace(host) || !IPAddress.TryParse(host.Trim(), out var ip))
-            throw new InvalidOperationException("Peer has no usable invite address.");
+        if (dest == null || dest.Kind != TransportKind.Udp)
+            return false;
 
-        var ep = new IPEndPoint(ip, GroupInviteCodec.InviteUdpPort);
-        var destUdp = UdpTransportAddress.FromIPEndPoint(ep);
         var udp = udpFactory.Acquire(IPAddress.Any, GroupInviteCodec.InviteUdpPort);
         try
         {
             await udp.StartAsync(cancellationToken).ConfigureAwait(false);
-            await udp.SendAsync(frame, destUdp, cancellationToken).ConfigureAwait(false);
+            await udp.SendAsync(frame, dest, cancellationToken).ConfigureAwait(false);
+            return true;
         }
         finally
         {
@@ -58,6 +60,19 @@ public static class GroupInviteSender
                 // ignore
             }
         }
+    }
+
+    /// <summary>UDP send; throws when the peer has no usable invite IP.</summary>
+    public static async Task SendToChatAsync(
+        ChatEntity peerChat,
+        byte[] frame,
+        IUdpTransportFactory udpFactory,
+        Func<TransportAddress, ITransport?>? resolveOutboundTransport = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (!await TrySendToChatAsync(peerChat, frame, udpFactory, resolveOutboundTransport, cancellationToken)
+                .ConfigureAwait(false))
+            throw new InvalidOperationException("Peer has no usable invite address.");
     }
 
     public static byte[] BuildFrame(
@@ -79,11 +94,13 @@ public static class GroupInviteSender
 
     private static TransportAddress? TryResolvePeerInviteAddress(ChatEntity peerChat)
     {
-        var host = PeerHostList.PrimaryHost(peerChat.PeerHost);
-        if (string.IsNullOrWhiteSpace(host))
-            return null;
-        if (IPAddress.TryParse(host.Trim(), out var ip))
-            return UdpTransportAddress.FromIPEndPoint(new IPEndPoint(ip, GroupInviteCodec.InviteUdpPort));
+        // Prefer any IP candidate, not only PrimaryHost (which may be BT MAC / NetworkId).
+        foreach (var host in PeerHostList.ParseIpCandidates(peerChat.PeerHost))
+        {
+            if (IPAddress.TryParse(host.Trim(), out var ip))
+                return UdpTransportAddress.FromIPEndPoint(new IPEndPoint(ip, GroupInviteCodec.InviteUdpPort));
+        }
+
         return null;
     }
 }
