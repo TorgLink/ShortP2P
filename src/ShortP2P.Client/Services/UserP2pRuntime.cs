@@ -99,6 +99,7 @@ public sealed class UserP2pRuntime : IAsyncDisposable
         
         if (MessengerServers == null) return;
         
+        MessengerServers.TrafficQualityProvider = () => Settings.TrafficQuality;
         LocalScan.PrioritizedExternalDiscoveryRound = async ct =>
         {
             var remote = await MessengerServers.KeepAliveAndListRemoteClientsAsync(ct).ConfigureAwait(false);
@@ -107,6 +108,7 @@ public sealed class UserP2pRuntime : IAsyncDisposable
             await SyncChatNicknamesFromPresenceAsync(remote, ct).ConfigureAwait(false);
             try
             {
+                // Throttled inside ProbeAndListRemoteBotsAsync (10s / 30s by traffic quality).
                 var bots = await MessengerServers.ProbeAndListRemoteBotsAsync(ct).ConfigureAwait(false);
                 LocalScan.ApplyBotDirectory(MessengerServerSyncService.ToBotDirectoryEntries(bots));
                 await MessengerServers.SyncBotKeysFromCatalogAsync(bots, ct).ConfigureAwait(false);
@@ -123,6 +125,8 @@ public sealed class UserP2pRuntime : IAsyncDisposable
         LocalScan.RequestPeerProfileViaMessengerServer = (id, ct) =>
             MessengerServers.RequestPeerProfileViaForwardAsync(id, ct);
         MessengerServers.PeerAboutMeApplied = (id, about) => LocalScan.ApplyCachedAboutMe(id, about);
+        MessengerServers.IncomingGroupInviteWire = (payload, ct) =>
+            RaiseIncomingGroupInviteAsync(payload, "MessengerServer");
     }
 
     /// <summary>Optional HTTPS messenger-server sync (long-poll inbox, ChatRequest, messages).</summary>
@@ -746,25 +750,8 @@ public sealed class UserP2pRuntime : IAsyncDisposable
             if (IsOwnInviteDatagram(remoteAddress))
                 return;
 
-            var accepted = await IncomingGroupInviteHandler.TryValidateAsync(payload, _auth, _chats)
+            await RaiseIncomingGroupInviteAsync(payload, remoteAddress.Kind.ToString())
                 .ConfigureAwait(false);
-            if (accepted == null)
-                return;
-
-            _logger.LogInformation(
-                "Incoming group invite for {GroupId} from {Peer} via transport kind {Kind}",
-                accepted.Invite.GroupId.ToString("N"),
-                accepted.InviterNetworkIdShort,
-                remoteAddress.Kind);
-
-            try
-            {
-                IncomingGroupInvite?.Invoke(this, accepted);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "IncomingGroupInvite subscriber failed");
-            }
         }
         catch (OperationCanceledException)
         {
@@ -773,6 +760,29 @@ public sealed class UserP2pRuntime : IAsyncDisposable
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to handle group invite from kind {Kind}", remoteAddress.Kind);
+        }
+    }
+
+    private async Task RaiseIncomingGroupInviteAsync(ReadOnlyMemory<byte> payload, string via)
+    {
+        var accepted = await IncomingGroupInviteHandler.TryValidateAsync(payload, _auth, _chats)
+            .ConfigureAwait(false);
+        if (accepted == null)
+            return;
+
+        _logger.LogInformation(
+            "Incoming group invite for {GroupId} from {Peer} via {Via}",
+            accepted.Invite.GroupId.ToString("N"),
+            accepted.InviterNetworkIdShort,
+            via);
+
+        try
+        {
+            IncomingGroupInvite?.Invoke(this, accepted);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "IncomingGroupInvite subscriber failed");
         }
     }
 

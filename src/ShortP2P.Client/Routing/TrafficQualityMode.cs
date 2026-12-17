@@ -67,6 +67,17 @@ public static class TrafficQualityModeExtensions
         return mode is TrafficQualityMode.Economy or TrafficQualityMode.UltraEconomy;
     }
 
+    /// <summary>
+    /// Min interval between messenger directory probes (GET /clients, GET /bots) on the discovery path.
+    /// Normal: 10 s; Economy / UltraEconomy: 30 s. On-demand probes may force refresh.
+    /// </summary>
+    public static TimeSpan GetMessengerServerDirectoryPeriod(this TrafficQualityMode mode) =>
+        mode.UsesReducedPresencePing() ? TimeSpan.FromSeconds(30) : TimeSpan.FromSeconds(10);
+
+    /// <summary>Alias kept for call sites that only refresh the bot catalog.</summary>
+    public static TimeSpan GetMessengerBotCatalogPeriod(this TrafficQualityMode mode) =>
+        mode.GetMessengerServerDirectoryPeriod();
+
     public static string GetDisplayLabel(this TrafficQualityMode mode)
     {
         return mode switch

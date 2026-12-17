@@ -53,6 +53,11 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
     /// <summary>Base URLs that answered 404 on bot routes. Bot downloads must not ask them.</summary>
     private readonly ConcurrentDictionary<string, byte> _serversWithoutBotApi = new(StringComparer.OrdinalIgnoreCase);
 
+    private readonly object _botsCatalogGate = new();
+    private DateTime _lastBotsProbeUtc = DateTime.MinValue;
+    private IReadOnlyList<BotCatalogDto> _lastBotsCatalog = [];
+    private readonly MessengerClientsCatalogCache _clientsCatalogCache;
+
     private CancellationTokenSource? _cts;
     private Task? _longPollLoop;
     private Task? _botPollLoop;
@@ -65,6 +70,34 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
         ChatRepository chats,
         ChatSessionCache sessions,
         MessengerServerManager manager,
+        AppDatabase database,
+        IBotVersionRepository? botVersions = null,
+        IPeerProfileStore? peerProfiles = null,
+        ILocalPeerProfileSource? localProfile = null,
+        ILogger<MessengerServerSyncService>? logger = null,
+        ServerCipherSessionStore? serverSessions = null)
+        : this(
+            auth,
+            chats,
+            sessions,
+            manager,
+            new SqliteMessengerClientsCatalogCacheStore(
+                database ?? throw new global::System.ArgumentNullException(nameof(database))),
+            botVersions,
+            peerProfiles,
+            localProfile,
+            logger,
+            serverSessions)
+    {
+    }
+
+    /// <summary>Test / alternate-store constructor.</summary>
+    public MessengerServerSyncService(
+        AuthService auth,
+        ChatRepository chats,
+        ChatSessionCache sessions,
+        MessengerServerManager manager,
+        IMessengerClientsCatalogCacheStore clientsCatalogCacheStore,
         IBotVersionRepository? botVersions = null,
         IPeerProfileStore? peerProfiles = null,
         ILocalPeerProfileSource? localProfile = null,
@@ -75,6 +108,9 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
         _chats = chats ?? throw new global::System.ArgumentNullException(nameof(chats));
         _sessions = sessions ?? throw new global::System.ArgumentNullException(nameof(sessions));
         _manager = manager ?? throw new global::System.ArgumentNullException(nameof(manager));
+        _clientsCatalogCache = new MessengerClientsCatalogCache(
+            clientsCatalogCacheStore
+            ?? throw new global::System.ArgumentNullException(nameof(clientsCatalogCacheStore)));
         _botVersions = botVersions;
         _peerProfiles = peerProfiles;
         _localProfile = localProfile;
@@ -90,6 +126,9 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
     /// Host should validate and raise UI; must not persist as chat history.
     /// </summary>
     public Func<ReadOnlyMemory<byte>, CancellationToken, Task>? IncomingGroupInviteWire { get; set; }
+
+    /// <summary>Optional: traffic quality for GET /bots discovery throttle (defaults to Normal).</summary>
+    public Func<TrafficQualityMode>? TrafficQualityProvider { get; set; }
 
     public MessengerServerManager Manager => _manager;
 
@@ -230,30 +269,79 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// GET /clients directory probe. Uses a 3-minute SQLite cache unless <paramref name="forceRefresh"/>.
+    /// </summary>
     public async Task<IReadOnlyList<ClientPresenceDto>> ProbeAndListRemoteClientsAsync(
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool forceRefresh = false)
     {
         var user = _auth.CurrentUser;
         if (user == null)
             return [];
 
+        var now = DateTime.UtcNow;
+        if (!forceRefresh)
+        {
+            var cached = await _clientsCatalogCache
+                .TryGetValidAsync(user.Id, now, cancellationToken)
+                .ConfigureAwait(false);
+            if (cached != null)
+            {
+                _logger.LogDebug(
+                    "GetClients served from cache for user {UserId} ({Count} entries, ttl={Ttl})",
+                    user.Id,
+                    cached.Count,
+                    MessengerClientsCatalogCache.Ttl);
+                return cached;
+            }
+        }
+
         var self = user.NetworkIdShort.Trim();
         var ready = await _manager.EnsureAllActiveReadyAsync(cancellationToken).ConfigureAwait(false);
-
-        return await ListRemoteClientsAsync(ready, self, cancellationToken).ConfigureAwait(false);
+        var clients = await ListRemoteClientsAsync(ready, self, cancellationToken).ConfigureAwait(false);
+        await _clientsCatalogCache.StoreAsync(user.Id, clients, DateTime.UtcNow, cancellationToken)
+            .ConfigureAwait(false);
+        return clients;
     }
 
-    /// <summary>GET /bots on each ready trusted server. Failures of one server are skipped.</summary>
+    /// <summary>
+    /// GET /bots on each ready trusted server. Failures of one server are skipped.
+    /// Discovery path is throttled (<see cref="TrafficQualityModeExtensions.GetMessengerBotCatalogPeriod"/>);
+    /// pass <paramref name="forceRefresh"/> for on-demand probes (e.g. open chat).
+    /// </summary>
     public async Task<IReadOnlyList<BotCatalogDto>> ProbeAndListRemoteBotsAsync(
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool forceRefresh = false)
     {
         var user = _auth.CurrentUser;
         if (user == null)
             return [];
 
+        var mode = TrafficQualityProvider?.Invoke() ?? TrafficQualityMode.Normal;
+        var period = mode.GetMessengerBotCatalogPeriod();
+        var now = DateTime.UtcNow;
+
+        if (!forceRefresh)
+        {
+            lock (_botsCatalogGate)
+            {
+                if (_lastBotsProbeUtc != DateTime.MinValue && now - _lastBotsProbeUtc < period)
+                    return _lastBotsCatalog;
+            }
+        }
+
         var self = user.NetworkIdShort.Trim();
         var ready = await _manager.EnsureAllActiveReadyAsync(cancellationToken).ConfigureAwait(false);
-        return await ListRemoteBotsAsync(ready, self, cancellationToken).ConfigureAwait(false);
+        var bots = await ListRemoteBotsAsync(ready, self, cancellationToken).ConfigureAwait(false);
+
+        lock (_botsCatalogGate)
+        {
+            _lastBotsProbeUtc = DateTime.UtcNow;
+            _lastBotsCatalog = bots;
+        }
+
+        return bots;
     }
 
     /// <summary>
@@ -438,7 +526,8 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
         IReadOnlyList<BotCatalogDto> bots;
         try
         {
-            bots = await ProbeAndListRemoteBotsAsync(cancellationToken).ConfigureAwait(false);
+            bots = await ProbeAndListRemoteBotsAsync(cancellationToken, forceRefresh: true)
+                .ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

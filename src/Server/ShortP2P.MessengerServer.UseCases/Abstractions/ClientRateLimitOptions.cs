@@ -8,7 +8,7 @@ public sealed class ClientRateLimitOptions
     public bool Enabled { get; set; } = true;
 
     /// <summary>Maximum requests allowed per NetworkId inside <see cref="Window"/>.</summary>
-    public int RequestsPerWindow { get; set; } = 60;
+    public int RequestsPerWindow { get; set; } = 20;
 
     /// <summary>Sliding window length (default 1 minute).</summary>
     public TimeSpan Window { get; set; } = TimeSpan.FromMinutes(1);

@@ -21,15 +21,26 @@ public sealed class MessengerServerManager : IAsyncDisposable
     public static readonly TimeSpan DefaultHttpTimeout = TimeSpan.FromSeconds(90);
     public static readonly TimeSpan BlobHttpTimeout = TimeSpan.FromMinutes(10);
     public static readonly TimeSpan PingPeriod = TimeSpan.FromSeconds(5);
-    public static readonly TimeSpan RatingRefreshPeriod = TimeSpan.FromMinutes(5);
+    /// <summary>AskServers / peer trust refresh loop period (ratings cached for this long).</summary>
+    public static readonly TimeSpan RatingRefreshPeriod = TimeSpan.FromHours(1);
+
+    /// <summary>Skip repeating AskRating gossip for the same peer while this TTL holds.</summary>
+    public static readonly TimeSpan AskRatingCacheTtl = TimeSpan.FromHours(1);
     public const int MaxAskServersWorkers = 3;
     public static readonly TimeSpan PingTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>How long a successful pin-matching certificate verify may skip HTTP re-fetch.</summary>
+    public static TimeSpan CertificateCacheTtl => MessengerServerCertificateCache.Ttl;
 
     private readonly AuthService _auth;
     private readonly DeviceIdProvider _deviceId;
     private readonly ConcurrentDictionary<int, MessengerServerConnection> _connections = new();
     private readonly ConcurrentDictionary<int, MessengerServerRankStats> _rankStats = new();
     private readonly ConcurrentDictionary<int, HashSet<string>> _registeredClients = new();
+    /// <summary>Key: (selfServerId, otherServerId) → UTC ticks when AskRating may run again.</summary>
+    private readonly ConcurrentDictionary<(int SelfId, int OtherId), long> _askRatingNotBeforeUtcTicks = new();
+    private long _askServersNotBeforeUtcTicks;
+    private readonly MessengerServerCertificateCache _certificateCache;
     private readonly ILogger<MessengerServerManager> _logger;
     private readonly IMessengerServerRepository _repository;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -45,11 +56,31 @@ public sealed class MessengerServerManager : IAsyncDisposable
         IMessengerServerRepository repository,
         AuthService auth,
         DeviceIdProvider deviceId,
+        AppDatabase database,
+        ILogger<MessengerServerManager>? logger = null)
+        : this(
+            repository,
+            auth,
+            deviceId,
+            new SqliteMessengerServerCertificateCacheStore(
+                database ?? throw new global::System.ArgumentNullException(nameof(database))),
+            logger)
+    {
+    }
+
+    /// <summary>Test / alternate-store constructor (memory or SQLite store).</summary>
+    public MessengerServerManager(
+        IMessengerServerRepository repository,
+        AuthService auth,
+        DeviceIdProvider deviceId,
+        IMessengerServerCertificateCacheStore certificateCacheStore,
         ILogger<MessengerServerManager>? logger = null)
     {
         _repository = repository ?? throw new global::System.ArgumentNullException(nameof(repository));
         _auth = auth ?? throw new global::System.ArgumentNullException(nameof(auth));
         _deviceId = deviceId ?? throw new global::System.ArgumentNullException(nameof(deviceId));
+        _certificateCache = new MessengerServerCertificateCache(
+            certificateCacheStore ?? throw new global::System.ArgumentNullException(nameof(certificateCacheStore)));
         _logger = logger ?? NullLogger<MessengerServerManager>.Instance;
     }
 
@@ -838,12 +869,28 @@ public sealed class MessengerServerManager : IAsyncDisposable
     /// <summary>
     /// Asks <c>AskServers</c> on local peers with trust rating ≥ 0.3 (1–3 parallel calls),
     /// then upserts local rows: new servers above the floor, existing rows get the arithmetic mean.
+    /// Skipped while the 1-hour ratings cache is still fresh unless <paramref name="forceRefresh"/>.
     /// </summary>
-    public async Task RefreshPeerTrustRatingsAsync(CancellationToken cancellationToken = default)
+    public async Task RefreshPeerTrustRatingsAsync(
+        CancellationToken cancellationToken = default,
+        bool forceRefresh = false)
     {
         var user = _auth.CurrentUser;
         if (user == null)
             return;
+
+        var nowTicks = DateTime.UtcNow.Ticks;
+        if (!forceRefresh)
+        {
+            var notBefore = Interlocked.Read(ref _askServersNotBeforeUtcTicks);
+            if (notBefore > 0 && nowTicks < notBefore)
+            {
+                _logger.LogDebug(
+                    "AskServers skipped: ratings cache still valid for {Remaining}",
+                    TimeSpan.FromTicks(notBefore - nowTicks));
+                return;
+            }
+        }
 
         var all = await _repository.ListByUserAsync(user.Id, cancellationToken).ConfigureAwait(false);
         var sources = all.Where(s => s.TrustRating >= TrustRatings.Floor && AllowsTraffic(s)).ToList();
@@ -886,9 +933,12 @@ public sealed class MessengerServerManager : IAsyncDisposable
             }).ConfigureAwait(false);
 
         var applied = await ApplyAskServersSamplesAsync(user.Id, samples, cancellationToken).ConfigureAwait(false);
+        Interlocked.Exchange(
+            ref _askServersNotBeforeUtcTicks,
+            DateTime.UtcNow.Add(AskRatingCacheTtl).Ticks);
         _logger.LogInformation(
-            "Trust ratings refreshed from {Sources} peers, {Targets} endpoints ({Updated} updated, {Added} added)",
-            sources.Count, applied.ReceivedCount, applied.UpdatedCount, applied.AddedCount);
+            "Trust ratings refreshed from {Sources} peers, {Targets} endpoints ({Updated} updated, {Added} added); cache {Ttl}",
+            sources.Count, applied.ReceivedCount, applied.UpdatedCount, applied.AddedCount, AskRatingCacheTtl);
     }
 
     /// <summary>
@@ -1056,6 +1106,16 @@ public sealed class MessengerServerManager : IAsyncDisposable
         MessengerServerEntity entity,
         CancellationToken cancellationToken)
     {
+        var expected = MessengerServerConnection.NormalizeFingerprint(entity.FingerprintSha256);
+        var now = DateTime.UtcNow;
+
+        // Hot path: skip GET /server/certificate while TTL is valid and pin is unchanged.
+        var (cacheHit, _) = await _certificateCache
+            .TryGetValidAsync(entity.Id, expected, now, cancellationToken)
+            .ConfigureAwait(false);
+        if (cacheHit)
+            return true;
+
         ServerCertificateResponse? cert = null;
         try
         {
@@ -1092,17 +1152,44 @@ public sealed class MessengerServerManager : IAsyncDisposable
         }
 
         var actual = MessengerServerConnection.NormalizeFingerprint(cert.FingerprintSha256);
-        var expected = MessengerServerConnection.NormalizeFingerprint(entity.FingerprintSha256);
         if (MessengerServerConnection.FingerprintsEqual(expected, actual))
+        {
+            await _certificateCache.StoreVerifiedMatchAsync(entity.Id, actual, now, cancellationToken)
+                .ConfigureAwait(false);
             return true;
+        }
+
+        // Fingerprint change is never treated as a silent legitimate rotation: invalidate cache,
+        // do not update the pin, and require repeated observations of the same alien fingerprint
+        // before marking the server untrusted (first sighting only blocks this EnsureReady).
+        var (confirmed, observationCount) = await _certificateCache
+            .RecordSuspiciousFingerprintChangeAsync(entity.Id, expected, actual, now, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (!confirmed)
+        {
+            _logger.LogWarning(
+                "Suspicious messenger certificate fingerprint for {BaseUrl} " +
+                "(possible falsification/spoofing, not accepted as key rotation). " +
+                "Pinned {Expected}, observed {Actual}. Observation {Count}/{Required}; " +
+                "traffic blocked until confirmed or pin matches again.",
+                entity.BaseUrl,
+                expected,
+                actual,
+                observationCount,
+                MessengerServerCertificateCache.SuspiciousChangeConfirmations);
+            return false;
+        }
 
         await PersistUntrustedAsync(entity, cancellationToken).ConfigureAwait(false);
         await ReportClaimToPeersAsync(entity, ServerClaimReason.WRONGCERT, cancellationToken)
             .ConfigureAwait(false);
 
         _logger.LogError(
-            "Messenger server certificate mismatch for {BaseUrl}. Expected {Expected}, got {Actual}. Marked untrusted.",
+            "Messenger server certificate mismatch for {BaseUrl} confirmed after {Count} observations. " +
+            "Expected {Expected}, got {Actual}. Marked untrusted (not accepted as rotation).",
             entity.BaseUrl,
+            observationCount,
             expected,
             actual);
 
@@ -1151,12 +1238,33 @@ public sealed class MessengerServerManager : IAsyncDisposable
             var expected = MessengerServerConnection.NormalizeFingerprint(entity.FingerprintSha256);
             if (!MessengerServerConnection.FingerprintsEqual(expected, actual))
             {
+                var now = DateTime.UtcNow;
+                var (confirmed, observationCount) = await _certificateCache
+                    .RecordSuspiciousFingerprintChangeAsync(
+                        entity.Id, expected, actual, now, cancellationToken)
+                    .ConfigureAwait(false);
+                if (!confirmed)
+                {
+                    _logger.LogWarning(
+                        "Suspicious messenger certificate after ping failure for {BaseUrl} " +
+                        "(possible falsification, not accepted as rotation). " +
+                        "Pinned {Expected}, observed {Actual}. Observation {Count}/{Required}.",
+                        entity.BaseUrl,
+                        expected,
+                        actual,
+                        observationCount,
+                        MessengerServerCertificateCache.SuspiciousChangeConfirmations);
+                    return;
+                }
+
                 await PersistUntrustedAsync(entity, cancellationToken).ConfigureAwait(false);
                 await ReportClaimToPeersAsync(entity, ServerClaimReason.WRONGCERT, cancellationToken)
                     .ConfigureAwait(false);
                 _logger.LogError(
-                    "Messenger server ping mismatch for {BaseUrl}. Expected {Expected}, got {Actual}. Marked untrusted.",
+                    "Messenger server ping mismatch for {BaseUrl} confirmed after {Count} observations. " +
+                    "Expected {Expected}, got {Actual}. Marked untrusted.",
                     entity.BaseUrl,
+                    observationCount,
                     expected,
                     actual);
                 TrustThreatDetected?.Invoke(this,
@@ -1167,6 +1275,8 @@ public sealed class MessengerServerManager : IAsyncDisposable
 
             // Host answered /certificate with the pinned fingerprint — keep Active.
             // A single failed Ping must not ClearSession / kill the long-poll waiter.
+            await _certificateCache.StoreVerifiedMatchAsync(entity.Id, actual, DateTime.UtcNow, cancellationToken)
+                .ConfigureAwait(false);
             RecordKeepAliveSuccess(entity.Id, PingTimeout);
             _logger.LogDebug(
                 "Messenger server ping failed but certificate ok for {BaseUrl}; keeping active",
@@ -1275,6 +1385,7 @@ public sealed class MessengerServerManager : IAsyncDisposable
         await _repository.UpdateAsync(entity, cancellationToken).ConfigureAwait(false);
         await DropConnectionAsync(entity).ConfigureAwait(false);
         _registeredClients.TryRemove(entity.Id, out _);
+        await _certificateCache.InvalidateAsync(entity.Id, cancellationToken).ConfigureAwait(false);
         _logger.LogWarning("Dropped connection to untrusted messenger server {BaseUrl} (id={Id})", entity.BaseUrl, entity.Id);
     }
 
@@ -1443,13 +1554,19 @@ public sealed class MessengerServerManager : IAsyncDisposable
             return;
         }
 
+        var nowTicks = DateTime.UtcNow.Ticks;
         foreach (var other in others)
         {
+            var key = (self.Id, other.Id);
+            if (_askRatingNotBeforeUtcTicks.TryGetValue(key, out var notBefore) && nowTicks < notBefore)
+                continue;
+
             if (!TryParseEndpoint(other.BaseUrl, out var ip, out var port))
                 continue;
             try
             {
                 await connection.Api.AskRatingAsync(ip, port, cancellationToken).ConfigureAwait(false);
+                _askRatingNotBeforeUtcTicks[key] = DateTime.UtcNow.Add(AskRatingCacheTtl).Ticks;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

@@ -104,7 +104,8 @@ public class ClientRateLimitBackoffTests
         return new MessengerServerManager(
             new StubMessengerServerRepository(),
             new AuthService(new StubUserAuthRepository(), storage),
-            new DeviceIdProvider(storage));
+            new DeviceIdProvider(storage),
+            new MemoryMessengerServerCertificateCacheStore());
     }
 
     private sealed class MemorySessionStorage : ISessionStorage

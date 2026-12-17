@@ -354,7 +354,11 @@ public sealed class MessengerServerManagerWireMockTests : IAsyncLifetime
     {
         var (ok, err) = await _auth.RegisterAsync("alice", "Password1");
         Assert.True(ok, err);
-        _manager = new MessengerServerManager(_servers, _auth, new DeviceIdProvider(_session));
+        _manager = new MessengerServerManager(
+            _servers,
+            _auth,
+            new DeviceIdProvider(_session),
+            new MemoryMessengerServerCertificateCacheStore());
         return _manager;
     }
 
