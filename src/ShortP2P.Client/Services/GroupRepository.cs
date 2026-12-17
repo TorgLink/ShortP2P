@@ -244,4 +244,124 @@ public sealed class GroupRepository(AppDatabase appDatabase)
                 await conn.UpdateAsync(outbox).ConfigureAwait(false);
             }
         });
+
+    public Task UpsertLocalMessageAsync(GroupLocalMessageEntity message, CancellationToken ct = default)
+    {
+        if (message == null)
+            throw new ArgumentNullException(nameof(message));
+        return _db.WriteAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var existing = await conn.Table<GroupLocalMessageEntity>()
+                .Where(m => m.UserId == message.UserId && m.MessageId == message.MessageId)
+                .FirstOrDefaultAsync()
+                .ConfigureAwait(false);
+            if (existing == null)
+                await conn.InsertAsync(message).ConfigureAwait(false);
+            else
+                await conn.UpdateAsync(message).ConfigureAwait(false);
+        });
+    }
+
+    public Task<IReadOnlyList<GroupLocalMessageEntity>> ListLocalMessagesAsync(
+        int userId,
+        string groupId,
+        CancellationToken ct = default) =>
+        _db.ReadAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var rows = await conn.Table<GroupLocalMessageEntity>()
+                .Where(m => m.UserId == userId && m.GroupId == groupId)
+                .ToListAsync()
+                .ConfigureAwait(false);
+            return (IReadOnlyList<GroupLocalMessageEntity>)rows
+                .OrderBy(m => m.CreatedUtcTicks)
+                .ThenBy(m => m.MessageId, StringComparer.Ordinal)
+                .ToList();
+        });
+
+    public Task<GroupLocalMessageEntity?> GetLocalMessageAsync(
+        int userId,
+        string messageId,
+        CancellationToken ct = default) =>
+        _db.ReadAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            return await conn.Table<GroupLocalMessageEntity>()
+                .Where(m => m.UserId == userId && m.MessageId == messageId)
+                .FirstOrDefaultAsync()
+                .ConfigureAwait(false);
+        });
+
+    public Task<IReadOnlyList<GroupLocalMessageEntity>> ListDueOutgoingLocalMessagesAsync(
+        int userId,
+        int maxRows,
+        CancellationToken ct = default)
+    {
+        var now = DateTime.UtcNow.Ticks;
+        var pending = GroupAggregateDeliveryStatusValues.Pending;
+        return _db.ReadAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var rows = await conn.Table<GroupLocalMessageEntity>()
+                .Where(m =>
+                    m.UserId == userId &&
+                    m.IsOutgoing &&
+                    m.DeliveryStatus == pending)
+                .ToListAsync()
+                .ConfigureAwait(false);
+            return (IReadOnlyList<GroupLocalMessageEntity>)rows
+                .Where(m => m.NextAttemptUtcTicks <= now)
+                .OrderBy(m => m.NextAttemptUtcTicks)
+                .Take(maxRows)
+                .ToList();
+        });
+    }
+
+    /// <summary>
+    /// True when group CR outbox still has unfinished targets (or none at all),
+    /// or an outgoing local message is not yet Delivered.
+    /// </summary>
+    public Task<bool> IsGroupSyncIncompleteAsync(int userId, string groupId, CancellationToken ct = default)
+    {
+        var sent = (int)GroupCrOutboxTargetStatus.Sent;
+        var delivered = GroupAggregateDeliveryStatusValues.Delivered;
+        return _db.ReadAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var outboxes = await conn.Table<GroupCrOutboxEntity>()
+                .Where(o => o.UserId == userId && o.GroupId == groupId)
+                .ToListAsync()
+                .ConfigureAwait(false);
+            foreach (var outbox in outboxes)
+            {
+                var targets = await conn.Table<GroupCrOutboxTargetEntity>()
+                    .Where(t => t.OutboxId == outbox.OutboxId)
+                    .ToListAsync()
+                    .ConfigureAwait(false);
+                if (targets.Count == 0)
+                    return true;
+                if (targets.Any(t => t.Status != sent))
+                    return true;
+            }
+
+            var messages = await conn.Table<GroupLocalMessageEntity>()
+                .Where(m => m.UserId == userId && m.GroupId == groupId && m.IsOutgoing)
+                .ToListAsync()
+                .ConfigureAwait(false);
+            return messages.Any(m => m.DeliveryStatus != delivered);
+        });
+    }
+}
+
+/// <summary>
+/// Numeric values for <c>GroupLocalMessageEntity.DeliveryStatus</c> (mirrors TorgLink aggregate enum).
+/// Kept here so Client does not reference the TorgLink assembly.
+/// </summary>
+internal static class GroupAggregateDeliveryStatusValues
+{
+    public const int Pending = 0;
+    public const int Sent = 1;
+    public const int Delivered = 2;
+    public const int Failed = 3;
 }

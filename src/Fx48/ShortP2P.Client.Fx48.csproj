@@ -30,6 +30,7 @@
     <Compile Include="..\ShortP2P.Client\Data\GroupCrOutboxTargetKind.cs" />
     <Compile Include="..\ShortP2P.Client\Data\GroupCrOutboxTargetStatus.cs" />
     <Compile Include="..\ShortP2P.Client\Data\GroupCrOutboxTargetEntity.cs" />
+    <Compile Include="..\ShortP2P.Client\Data\GroupLocalMessageEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\BotVersionEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\PeerBlacklistEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\PeerProfileEntity.cs" />

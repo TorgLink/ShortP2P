@@ -163,6 +163,7 @@ public sealed class AppDatabase
         await connection.CreateTableAsync<GroupMemberEntity>().ConfigureAwait(false);
         await connection.CreateTableAsync<GroupCrOutboxEntity>().ConfigureAwait(false);
         await connection.CreateTableAsync<GroupCrOutboxTargetEntity>().ConfigureAwait(false);
+        await connection.CreateTableAsync<GroupLocalMessageEntity>().ConfigureAwait(false);
 
         try
         {
