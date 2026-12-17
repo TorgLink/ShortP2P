@@ -7,6 +7,7 @@ using ShortP2P.Auth;
 using ShortP2P.Auth.Data;
 using ShortP2P.Client.ChatMedia;
 using ShortP2P.Client.Data;
+using ShortP2P.Client.Routing;
 using ShortP2P.Crypto;
 using ShortP2P.Discovery;
 using ShortP2P.Discovery.Gossip;
@@ -83,6 +84,12 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
 
     /// <summary>Optional: refresh LAN scan AboutMe after a server-forward profile reply.</summary>
     public Action<CompressedNetworkId, string>? PeerAboutMeApplied { get; set; }
+
+    /// <summary>
+    /// Optional: plaintext GroupInvite (0x34) decrypted from an inbox message.
+    /// Host should validate and raise UI; must not persist as chat history.
+    /// </summary>
+    public Func<ReadOnlyMemory<byte>, CancellationToken, Task>? IncomingGroupInviteWire { get; set; }
 
     public MessengerServerManager Manager => _manager;
 
@@ -2157,6 +2164,25 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
             if (!_manager.AllowsTraffic(connection))
                 break;
 
+            var cooloff = _manager.GetClientRateLimitDelay(connection.Entity.Id);
+            if (cooloff > TimeSpan.Zero)
+            {
+                _logger.LogDebug(
+                    "Long-poll cooloff on {BaseUrl}: waiting {Delay}",
+                    connection.Entity.BaseUrl,
+                    cooloff);
+                try
+                {
+                    await Task.Delay(cooloff, cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+
+                continue;
+            }
+
             try
             {
                 var sw = Stopwatch.StartNew();
@@ -2201,6 +2227,28 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
             {
                 if (!_manager.AllowsTraffic(connection))
                     break;
+
+                if (MessengerServerManager.IsClientRateLimitException(ex))
+                {
+                    var delay = _manager.GetClientRateLimitDelay(connection.Entity.Id);
+                    if (delay <= TimeSpan.Zero)
+                        delay = TimeSpan.FromSeconds(2);
+                    _logger.LogDebug(
+                        ex,
+                        "Long-poll rate-limited on {BaseUrl}; waiting {Delay}",
+                        connection.Entity.BaseUrl,
+                        delay);
+                    try
+                    {
+                        await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+
+                    continue;
+                }
 
                 _logger.LogDebug(ex, "Long-poll failed on {BaseUrl}", connection.Entity.BaseUrl);
                 try
@@ -2579,6 +2627,8 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
             if (string.IsNullOrWhiteSpace(message.EncryptedDataBase64))
             {
                 _logger.LogDebug("Skipping server message {MessageId}: empty payload", message.MessageId);
+                await AckInboxMessageAsync(connection, message.MessageId, notifySender: false, cancellationToken)
+                    .ConfigureAwait(false);
                 continue;
             }
 
@@ -2591,7 +2641,11 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
             }
             catch (Exception ex)
             {
+                // Poison / non-envelope payload (e.g. JSON byte '{'=123): must leave the inbox
+                // or every long-poll retries it and burns the client rate limit.
                 _logger.LogError(ex, "Failed to decrypt server message {MessageId}", message.MessageId);
+                await AckInboxMessageAsync(connection, message.MessageId, notifySender: false, cancellationToken)
+                    .ConfigureAwait(false);
                 continue;
             }
 
@@ -2623,7 +2677,53 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
 
             var contentAccepted = false;
             var wire = opened.ChatWire;
-            if (wire != null)
+            if (wire != null && wire.Length > 0 && wire[0] == GroupInviteCodec.FrameGroupInvite)
+            {
+                await _ingestGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    var isNew = await _chats.TryClaimServerMessageAsync(message.MessageId).ConfigureAwait(false);
+                    if (!isNew)
+                    {
+                        _logger.LogDebug(
+                            "Duplicate server GroupInvite {MessageId} from {BaseUrl} — skip, still ack",
+                            message.MessageId,
+                            connection.Entity.BaseUrl);
+                        contentAccepted = true;
+                    }
+                    else
+                    {
+                        var cb = IncomingGroupInviteWire;
+                        if (cb != null)
+                        {
+                            try
+                            {
+                                await cb(wire, cancellationToken).ConfigureAwait(false);
+                            }
+                            catch (Exception ex) when (ex is not OperationCanceledException)
+                            {
+                                _logger.LogWarning(ex,
+                                    "IncomingGroupInviteWire callback failed for {MessageId}",
+                                    message.MessageId);
+                            }
+                        }
+                        else
+                        {
+                            _logger.LogDebug(
+                                "GroupInvite {MessageId} from {PeerId}: no IncomingGroupInviteWire callback",
+                                message.MessageId,
+                                peerId);
+                        }
+
+                        contentAccepted = true;
+                    }
+                }
+                finally
+                {
+                    _ingestGate.Release();
+                }
+            }
+            else if (wire != null)
             {
             await _ingestGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
@@ -2670,21 +2770,36 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
 
             // Notify the sender only when chat content was accepted. Control-only frames
             // (unknown session → re-key, probe ack) discard the inbox copy without a ticket.
-            try
-            {
-                await TrackAsync(connection, () => connection.Api.SubmitDeliveryReceiptAsync(
-                    new DeliveryReceiptRequest
-                    {
-                        MessageId = message.MessageId,
-                        ReceivedAtUtc = DateTime.UtcNow,
-                        NotifySender = contentAccepted
-                    },
-                    cancellationToken)).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                _logger.LogError(ex, "Delivery receipt failed for {MessageId}", message.MessageId);
-            }
+            await AckInboxMessageAsync(connection, message.MessageId, contentAccepted, cancellationToken)
+                .ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Removes <paramref name="messageId"/> from this device's server inbox.
+    /// <paramref name="notifySender"/> true only when chat content was accepted.
+    /// </summary>
+    private async Task AckInboxMessageAsync(
+        MessengerServerConnection connection,
+        string messageId,
+        bool notifySender,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _chats.TryClaimServerMessageAsync(messageId).ConfigureAwait(false);
+            await TrackAsync(connection, () => connection.Api.SubmitDeliveryReceiptAsync(
+                new DeliveryReceiptRequest
+                {
+                    MessageId = messageId,
+                    ReceivedAtUtc = DateTime.UtcNow,
+                    NotifySender = notifySender
+                },
+                cancellationToken)).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogError(ex, "Delivery receipt failed for {MessageId}", messageId);
         }
     }
 
@@ -2834,6 +2949,8 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
     {
         if (!_manager.AllowsTraffic(connection))
             throw new InvalidOperationException("Messenger server is not trusted.");
+        if (_manager.IsClientRateLimited(connection.Entity.Id))
+            throw new InvalidOperationException("Messenger server is client rate-limited.");
 
         try
         {
@@ -2847,7 +2964,10 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _manager.RecordRequestFailure(connection.Entity.Id);
+            if (MessengerServerManager.IsClientRateLimitException(ex))
+                _manager.RecordClientRateLimit(connection.Entity.Id);
+            else
+                _manager.RecordRequestFailure(connection.Entity.Id);
             throw;
         }
     }
@@ -2876,6 +2996,8 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
     {
         if (!_manager.AllowsTraffic(connection))
             throw new InvalidOperationException("Messenger server is not trusted.");
+        if (_manager.IsClientRateLimited(connection.Entity.Id))
+            throw new InvalidOperationException("Messenger server is client rate-limited.");
 
         try
         {
@@ -2884,7 +3006,10 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _manager.RecordRequestFailure(connection.Entity.Id);
+            if (MessengerServerManager.IsClientRateLimitException(ex))
+                _manager.RecordClientRateLimit(connection.Entity.Id);
+            else
+                _manager.RecordRequestFailure(connection.Entity.Id);
             throw;
         }
     }
@@ -2893,6 +3018,8 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
     {
         if (!_manager.AllowsTraffic(connection))
             throw new InvalidOperationException("Messenger server is not trusted.");
+        if (_manager.IsClientRateLimited(connection.Entity.Id))
+            throw new InvalidOperationException("Messenger server is client rate-limited.");
 
         try
         {
@@ -2902,7 +3029,10 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _manager.RecordRequestFailure(connection.Entity.Id);
+            if (MessengerServerManager.IsClientRateLimitException(ex))
+                _manager.RecordClientRateLimit(connection.Entity.Id);
+            else
+                _manager.RecordRequestFailure(connection.Entity.Id);
             throw;
         }
     }

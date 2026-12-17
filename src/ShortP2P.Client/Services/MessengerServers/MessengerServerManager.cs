@@ -142,6 +142,73 @@ public sealed class MessengerServerManager : IAsyncDisposable
 
     public bool IsServerAvailable(int serverId) => GetRankStats(serverId).IsAvailable;
 
+    /// <summary>True while this server is in client cooloff after 429 / TooManyRequests.</summary>
+    public bool IsClientRateLimited(int serverId) =>
+        GetRankStatsRef(serverId).IsClientRateLimited(DateTime.UtcNow);
+
+    /// <summary>
+    /// Remaining cooloff for <paramref name="serverId"/>, or <see cref="TimeSpan.Zero"/> if none.
+    /// </summary>
+    public TimeSpan GetClientRateLimitDelay(int serverId)
+    {
+        var stats = GetRankStatsRef(serverId);
+        lock (stats)
+        {
+            if (stats.RateLimitedUntilUtc is not { } until)
+                return TimeSpan.Zero;
+            var remaining = until - DateTime.UtcNow;
+            return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+        }
+    }
+
+    /// <summary>
+    /// Delay seconds for consecutive rate-limit hit N: <c>min(N * e^(N/2), 60)</c>, ceil, at least 1.
+    /// </summary>
+    public static int ComputeClientRateLimitDelaySeconds(int consecutiveRateLimits)
+    {
+        var n = Math.Max(1, consecutiveRateLimits);
+        var delay = n * Math.Exp(n / 2.0);
+        return Math.Clamp((int)Math.Ceiling(delay), 1, 60);
+    }
+
+    /// <summary>
+    /// Records a 429 / TooManyRequests for <paramref name="serverId"/> and starts cooloff.
+    /// Returns the cooloff duration applied.
+    /// </summary>
+    public TimeSpan RecordClientRateLimit(int serverId)
+    {
+        var stats = _rankStats.GetOrAdd(serverId, _ => new MessengerServerRankStats());
+        int n;
+        int delaySec;
+        DateTime until;
+        lock (stats)
+        {
+            if (stats.ConsecutiveClientRateLimits < int.MaxValue)
+                stats.ConsecutiveClientRateLimits++;
+            n = Math.Max(1, stats.ConsecutiveClientRateLimits);
+            delaySec = ComputeClientRateLimitDelaySeconds(n);
+            until = DateTime.UtcNow.AddSeconds(delaySec);
+            stats.RateLimitedUntilUtc = until;
+            stats.LastFailureUtc = DateTime.UtcNow;
+        }
+
+        _logger.LogWarning(
+            "Messenger server {ServerId} client rate-limited: N={N}, cooloff={Delay}s until {Until:o}",
+            serverId,
+            n,
+            delaySec,
+            until);
+        RaiseLinkStatusChanged();
+        return TimeSpan.FromSeconds(delaySec);
+    }
+
+    /// <summary>True when the exception is an HTTP 429 / TooManyRequests from the messenger API.</summary>
+    public static bool IsClientRateLimitException(Exception ex) =>
+        ex is MessengerServerApiException api &&
+        ((int)api.StatusCode == 429 ||
+         string.Equals(api.ErrorCode, "TooManyRequests", StringComparison.OrdinalIgnoreCase) ||
+         (api.Message?.Contains("rate limit", StringComparison.OrdinalIgnoreCase) ?? false));
+
     /// <summary>Base URL of a live connection by server id, if present.</summary>
     public bool TryGetServerBaseUrl(int serverId, out string? baseUrl)
     {
@@ -250,7 +317,7 @@ public sealed class MessengerServerManager : IAsyncDisposable
     public IReadOnlyList<MessengerServerConnection> OrderConnectionsForDelivery(
         IEnumerable<MessengerServerConnection> connections) =>
         connections
-            .Where(c => AllowsTraffic(c))
+            .Where(c => AllowsTraffic(c) && !IsClientRateLimited(c.Entity.Id))
             .OrderBy(c => c, Comparer<MessengerServerConnection>.Create((a, b) =>
                 MessengerServerDeliveryPreference.CompareConnections(
                     a, b, GetRankStatsRef, GetRegisteredClientCount)))
@@ -263,6 +330,8 @@ public sealed class MessengerServerManager : IAsyncDisposable
         lock (stats)
         {
             stats.ConsecutiveFailures = 0;
+            stats.ConsecutiveClientRateLimits = 0;
+            stats.RateLimitedUntilUtc = null;
             stats.LastSuccessUtc = DateTime.UtcNow;
         }
     }
@@ -288,6 +357,8 @@ public sealed class MessengerServerManager : IAsyncDisposable
         lock (stats)
         {
             stats.ConsecutiveFailures = 0;
+            stats.ConsecutiveClientRateLimits = 0;
+            stats.RateLimitedUntilUtc = null;
             stats.LastSuccessUtc = DateTime.UtcNow;
             stats.LastKeepAliveRttMs = ms;
         }
@@ -311,6 +382,8 @@ public sealed class MessengerServerManager : IAsyncDisposable
             return new MessengerServerRankStats
             {
                 ConsecutiveFailures = stats.ConsecutiveFailures,
+                ConsecutiveClientRateLimits = stats.ConsecutiveClientRateLimits,
+                RateLimitedUntilUtc = stats.RateLimitedUntilUtc,
                 LastKeepAliveRttMs = stats.LastKeepAliveRttMs,
                 LastSuccessUtc = stats.LastSuccessUtc,
                 LastFailureUtc = stats.LastFailureUtc

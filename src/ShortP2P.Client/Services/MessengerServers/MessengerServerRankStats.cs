@@ -6,6 +6,15 @@ public sealed class MessengerServerRankStats
     /// <summary>Consecutive failed HTTP calls of any kind; reset on success.</summary>
     public int ConsecutiveFailures { get; set; }
 
+    /// <summary>
+    /// Consecutive HTTP 429 / TooManyRequests from this server; reset on success.
+    /// Drives client cooloff: <c>min(N * e^(N/2), 60)</c> seconds.
+    /// </summary>
+    public int ConsecutiveClientRateLimits { get; set; }
+
+    /// <summary>Do not send HTTP to this server until this UTC time (client rate-limit cooloff).</summary>
+    public DateTime? RateLimitedUntilUtc { get; set; }
+
     /// <summary>Last successful KeepAlive round-trip, milliseconds. Null if never measured.</summary>
     public long? LastKeepAliveRttMs { get; set; }
 
@@ -19,8 +28,14 @@ public sealed class MessengerServerRankStats
     /// </summary>
     public const int UnavailableAfterFailures = 3;
 
-    /// <summary>True until several consecutive tracked requests fail.</summary>
-    public bool IsAvailable => ConsecutiveFailures < UnavailableAfterFailures;
+    /// <summary>True when cooloff from client rate limit is still active.</summary>
+    public bool IsClientRateLimited(DateTime utcNow) =>
+        RateLimitedUntilUtc is { } until && utcNow < until;
+
+    /// <summary>True until several consecutive tracked requests fail, and not in rate-limit cooloff.</summary>
+    public bool IsAvailable =>
+        ConsecutiveFailures < UnavailableAfterFailures &&
+        !IsClientRateLimited(DateTime.UtcNow);
 }
 
 /// <summary>
