@@ -159,6 +159,43 @@ public sealed class AppDatabase
         await connection.CreateTableAsync<BotVersionEntity>().ConfigureAwait(false);
         await connection.CreateTableAsync<PeerBlacklistEntity>().ConfigureAwait(false);
         await connection.CreateTableAsync<PeerProfileEntity>().ConfigureAwait(false);
+        await connection.CreateTableAsync<GroupEntity>().ConfigureAwait(false);
+        await connection.CreateTableAsync<GroupMemberEntity>().ConfigureAwait(false);
+        await connection.CreateTableAsync<GroupCrOutboxEntity>().ConfigureAwait(false);
+        await connection.CreateTableAsync<GroupCrOutboxTargetEntity>().ConfigureAwait(false);
+
+        try
+        {
+            await connection.ExecuteAsync(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ux_group_members_user_group_nid ON group_members(UserId, GroupId, NetworkId)")
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            // ignore
+        }
+
+        try
+        {
+            await connection.ExecuteAsync(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ux_group_cr_outbox_crid ON group_cr_outbox(UserId, CrId)")
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            // ignore
+        }
+
+        try
+        {
+            await connection.ExecuteAsync(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ux_group_cr_outbox_targets_key ON group_cr_outbox_targets(OutboxId, TargetKind, TargetKey)")
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            // ignore
+        }
 
         await TryAlterAsync(connection,
             "ALTER TABLE messenger_servers ADD COLUMN TrustRating REAL NOT NULL DEFAULT 0.8").ConfigureAwait(false);

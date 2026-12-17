@@ -22,6 +22,14 @@
     <Compile Include="..\ShortP2P.Client\Data\MessageDeliveryStatus.cs" />
     <Compile Include="..\ShortP2P.Client\Data\OutgoingServerMessageEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\MessengerServerEntity.cs" />
+    <Compile Include="..\ShortP2P.Client\Data\MessengerServerInactiveReason.cs" />
+    <Compile Include="..\ShortP2P.Client\Data\GroupEntity.cs" />
+    <Compile Include="..\ShortP2P.Client\Data\GroupMemberEntity.cs" />
+    <Compile Include="..\ShortP2P.Client\Data\GroupCrChangeType.cs" />
+    <Compile Include="..\ShortP2P.Client\Data\GroupCrOutboxEntity.cs" />
+    <Compile Include="..\ShortP2P.Client\Data\GroupCrOutboxTargetKind.cs" />
+    <Compile Include="..\ShortP2P.Client\Data\GroupCrOutboxTargetStatus.cs" />
+    <Compile Include="..\ShortP2P.Client\Data\GroupCrOutboxTargetEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\BotVersionEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\PeerBlacklistEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\PeerProfileEntity.cs" />
@@ -68,6 +76,7 @@
     <Compile Include="..\ShortP2P.Client\Routing\LocalEndpointHelper.cs" />
     <Compile Include="..\ShortP2P.Client\Routing\ChatInviteCodec.cs" />
     <Compile Include="..\ShortP2P.Client\Services\ChatRepository.cs" />
+    <Compile Include="..\ShortP2P.Client\Services\GroupRepository.cs" />
     <Compile Include="..\ShortP2P.Client\Services\ChatMessageAppendedEventArgs.cs" />
     <Compile Include="..\ShortP2P.Client\Services\ChatCreatedEventArgs.cs" />
     <Compile Include="..\ShortP2P.Client\Services\PeerPublicKeyChangedEventArgs.cs" />

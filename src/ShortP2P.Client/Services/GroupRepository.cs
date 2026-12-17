@@ -1,0 +1,247 @@
+using ShortP2P.Client.Data;
+using SQLite;
+
+namespace ShortP2P.Client.Services;
+
+/// <summary>
+/// Local SQLite persistence for group Actual State and CR outbox.
+/// All methods are async; callers must not block the UI thread with GetResult.
+/// </summary>
+public sealed class GroupRepository(AppDatabase appDatabase)
+{
+    private readonly AppDatabase _db = appDatabase ?? throw new ArgumentNullException(nameof(appDatabase));
+
+    public static string FormatGroupId(Guid groupId) => groupId.ToString("N");
+
+    public static bool TryParseGroupId(string? raw, out Guid groupId) =>
+        Guid.TryParseExact(raw ?? "", "N", out groupId) || Guid.TryParse(raw, out groupId);
+
+    public static string MessengerServerTargetKey(string baseUrl, string fingerprintSha256) =>
+        (baseUrl ?? "").Trim().TrimEnd('/') + "|" + (fingerprintSha256 ?? "").Trim();
+
+    public Task<IReadOnlyList<GroupEntity>> ListGroupsForUserAsync(int userId, CancellationToken ct = default) =>
+        _db.ReadAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var rows = await conn.Table<GroupEntity>()
+                .Where(g => g.UserId == userId)
+                .ToListAsync()
+                .ConfigureAwait(false);
+            return (IReadOnlyList<GroupEntity>)rows
+                .OrderBy(g => g.Name, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        });
+
+    public Task<GroupEntity?> GetGroupAsync(int userId, string groupId, CancellationToken ct = default) =>
+        _db.ReadAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            return await conn.Table<GroupEntity>()
+                .Where(g => g.UserId == userId && g.GroupId == groupId)
+                .FirstOrDefaultAsync()
+                .ConfigureAwait(false);
+        });
+
+    public Task<IReadOnlyList<GroupMemberEntity>> ListMembersAsync(int userId, string groupId,
+        CancellationToken ct = default) =>
+        _db.ReadAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var rows = await conn.Table<GroupMemberEntity>()
+                .Where(m => m.UserId == userId && m.GroupId == groupId)
+                .ToListAsync()
+                .ConfigureAwait(false);
+            return (IReadOnlyList<GroupMemberEntity>)rows;
+        });
+
+    public Task<GroupMemberEntity?> GetMemberAsync(int userId, string groupId, string networkId,
+        CancellationToken ct = default) =>
+        _db.ReadAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            return await conn.Table<GroupMemberEntity>()
+                .Where(m => m.UserId == userId && m.GroupId == groupId && m.NetworkId == networkId)
+                .FirstOrDefaultAsync()
+                .ConfigureAwait(false);
+        });
+
+    /// <summary>
+    /// Inserts group + members in one write. Does not enqueue outbox (caller does).
+    /// </summary>
+    public Task UpsertGroupWithMembersAsync(
+        GroupEntity group,
+        IReadOnlyList<GroupMemberEntity> members,
+        CancellationToken ct = default)
+    {
+        if (group == null)
+            throw new ArgumentNullException(nameof(group));
+        if (members == null)
+            throw new ArgumentNullException(nameof(members));
+        return _db.WriteAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var existing = await conn.Table<GroupEntity>()
+                .Where(g => g.UserId == group.UserId && g.GroupId == group.GroupId)
+                .FirstOrDefaultAsync()
+                .ConfigureAwait(false);
+            if (existing == null)
+                await conn.InsertAsync(group).ConfigureAwait(false);
+            else
+                await conn.UpdateAsync(group).ConfigureAwait(false);
+
+            var oldMembers = await conn.Table<GroupMemberEntity>()
+                .Where(m => m.UserId == group.UserId && m.GroupId == group.GroupId)
+                .ToListAsync()
+                .ConfigureAwait(false);
+            foreach (var old in oldMembers)
+                await conn.DeleteAsync(old).ConfigureAwait(false);
+
+            foreach (var m in members)
+            {
+                m.UserId = group.UserId;
+                m.GroupId = group.GroupId;
+                await conn.InsertAsync(m).ConfigureAwait(false);
+            }
+        });
+    }
+
+    public Task UpdateGroupAsync(GroupEntity group, CancellationToken ct = default)
+    {
+        if (group == null)
+            throw new ArgumentNullException(nameof(group));
+        return _db.WriteAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            await conn.UpdateAsync(group).ConfigureAwait(false);
+        });
+    }
+
+    public Task UpsertMemberAsync(GroupMemberEntity member, CancellationToken ct = default)
+    {
+        if (member == null)
+            throw new ArgumentNullException(nameof(member));
+        return _db.WriteAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var existing = await conn.Table<GroupMemberEntity>()
+                .Where(m =>
+                    m.UserId == member.UserId &&
+                    m.GroupId == member.GroupId &&
+                    m.NetworkId == member.NetworkId)
+                .FirstOrDefaultAsync()
+                .ConfigureAwait(false);
+            if (existing == null)
+            {
+                await conn.InsertAsync(member).ConfigureAwait(false);
+                return;
+            }
+
+            member.Id = existing.Id;
+            await conn.UpdateAsync(member).ConfigureAwait(false);
+        });
+    }
+
+    /// <summary>
+    /// Enqueues a CR if <paramref name="crId"/> is new for this user. Returns false if already present.
+    /// </summary>
+    public Task<bool> TryEnqueueOutboxAsync(
+        GroupCrOutboxEntity outbox,
+        IReadOnlyList<GroupCrOutboxTargetEntity> targets,
+        CancellationToken ct = default)
+    {
+        if (outbox == null)
+            throw new ArgumentNullException(nameof(outbox));
+        if (targets == null)
+            throw new ArgumentNullException(nameof(targets));
+        return _db.WriteAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var dup = await conn.Table<GroupCrOutboxEntity>()
+                .Where(o => o.UserId == outbox.UserId && o.CrId == outbox.CrId)
+                .FirstOrDefaultAsync()
+                .ConfigureAwait(false);
+            if (dup != null)
+                return false;
+
+            await conn.InsertAsync(outbox).ConfigureAwait(false);
+            foreach (var t in targets)
+            {
+                t.OutboxId = outbox.OutboxId;
+                await conn.InsertAsync(t).ConfigureAwait(false);
+            }
+
+            return true;
+        });
+    }
+
+    public Task<IReadOnlyList<(GroupCrOutboxEntity Outbox, GroupCrOutboxTargetEntity Target)>>
+        ListDueOutboxTargetsAsync(int maxRows, CancellationToken ct = default)
+    {
+        var now = DateTime.UtcNow.Ticks;
+        return _db.ReadAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var pending = (int)GroupCrOutboxTargetStatus.Pending;
+            var failed = (int)GroupCrOutboxTargetStatus.Failed;
+            var pendingRows = await conn.Table<GroupCrOutboxTargetEntity>()
+                .Where(t => t.Status == pending)
+                .ToListAsync()
+                .ConfigureAwait(false);
+            var failedRows = await conn.Table<GroupCrOutboxTargetEntity>()
+                .Where(t => t.Status == failed)
+                .ToListAsync()
+                .ConfigureAwait(false);
+
+            var due = new List<(GroupCrOutboxEntity, GroupCrOutboxTargetEntity)>();
+            foreach (var t in pendingRows.Concat(failedRows))
+            {
+                if (due.Count >= maxRows)
+                    break;
+                var outbox = await conn.Table<GroupCrOutboxEntity>()
+                    .Where(o => o.OutboxId == t.OutboxId)
+                    .FirstOrDefaultAsync()
+                    .ConfigureAwait(false);
+                if (outbox == null)
+                    continue;
+                if (outbox.NextAttemptUtcTicks > now)
+                    continue;
+                due.Add((outbox, t));
+            }
+
+            return (IReadOnlyList<(GroupCrOutboxEntity, GroupCrOutboxTargetEntity)>)due;
+        });
+    }
+
+    public Task MarkOutboxTargetAsync(
+        int targetRowId,
+        GroupCrOutboxTargetStatus status,
+        string? lastError,
+        long nextAttemptUtcTicks,
+        CancellationToken ct = default) =>
+        _db.WriteAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var row = await conn.Table<GroupCrOutboxTargetEntity>()
+                .Where(t => t.Id == targetRowId)
+                .FirstOrDefaultAsync()
+                .ConfigureAwait(false);
+            if (row == null)
+                return;
+
+            row.Status = (int)status;
+            row.Attempts += 1;
+            row.LastError = lastError;
+            row.LastAttemptUtcTicks = DateTime.UtcNow.Ticks;
+            await conn.UpdateAsync(row).ConfigureAwait(false);
+
+            var outbox = await conn.Table<GroupCrOutboxEntity>()
+                .Where(o => o.OutboxId == row.OutboxId)
+                .FirstOrDefaultAsync()
+                .ConfigureAwait(false);
+            if (outbox != null)
+            {
+                outbox.NextAttemptUtcTicks = nextAttemptUtcTicks;
+                await conn.UpdateAsync(outbox).ConfigureAwait(false);
+            }
+        });
+}
