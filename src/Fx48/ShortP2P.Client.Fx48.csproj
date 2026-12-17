@@ -76,8 +76,13 @@
     <Compile Include="..\ShortP2P.Client\Routing\DiscoveredLocalPeer.cs" />
     <Compile Include="..\ShortP2P.Client\Routing\LocalEndpointHelper.cs" />
     <Compile Include="..\ShortP2P.Client\Routing\ChatInviteCodec.cs" />
+    <Compile Include="..\ShortP2P.Client\Routing\GroupInviteCodec.cs" />
+    <Compile Include="..\ShortP2P.Client\Routing\GroupInviteMessage.cs" />
     <Compile Include="..\ShortP2P.Client\Services\ChatRepository.cs" />
     <Compile Include="..\ShortP2P.Client\Services\GroupRepository.cs" />
+    <Compile Include="..\ShortP2P.Client\Services\GroupInviteReceivedEventArgs.cs" />
+    <Compile Include="..\ShortP2P.Client\Services\GroupInviteSender.cs" />
+    <Compile Include="..\ShortP2P.Client\Services\IncomingGroupInviteHandler.cs" />
     <Compile Include="..\ShortP2P.Client\Services\ChatMessageAppendedEventArgs.cs" />
     <Compile Include="..\ShortP2P.Client\Services\ChatCreatedEventArgs.cs" />
     <Compile Include="..\ShortP2P.Client\Services\PeerPublicKeyChangedEventArgs.cs" />

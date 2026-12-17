@@ -141,6 +141,18 @@ public sealed class GroupRepository(AppDatabase appDatabase)
         });
     }
 
+    public Task DeleteMemberAsync(int userId, string groupId, string networkId, CancellationToken ct = default) =>
+        _db.WriteAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var existing = await conn.Table<GroupMemberEntity>()
+                .Where(m => m.UserId == userId && m.GroupId == groupId && m.NetworkId == networkId)
+                .FirstOrDefaultAsync()
+                .ConfigureAwait(false);
+            if (existing != null)
+                await conn.DeleteAsync(existing).ConfigureAwait(false);
+        });
+
     /// <summary>
     /// Enqueues a CR if <paramref name="crId"/> is new for this user. Returns false if already present.
     /// </summary>

@@ -8,6 +8,7 @@ public static class GroupCrChangeType
 
     public const string SetAttachmentPolicy = "SetAttachmentPolicy";
     public const string ApproveMember = "ApproveMember";
+    public const string AddMember = "AddMember";
     public const string BanMember = "BanMember";
     public const string UnbanMember = "UnbanMember";
 }

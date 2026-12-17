@@ -59,6 +59,9 @@ public sealed class UserP2pRuntime : IAsyncDisposable
     private UdpTransport? _inviteUdp;
     private CancellationTokenSource? _presencePingWorkCts;
 
+    /// <summary>Valid GroupInvite (0x34) from a known contact after trust/sig/TTL/blacklist checks.</summary>
+    public event EventHandler<GroupInviteReceivedEventArgs>? IncomingGroupInvite;
+
     public UserP2pRuntime(P2pRoutingSettingsStore store, AuthService auth, ChatRepository chats,
         ChatMediaOptions chatMedia, IUdpTransportFactory udpTransportFactory, ChatSessionCache sessionCache,
         P2pCryptoSessionCache cryptoSessionCache,
@@ -684,13 +687,18 @@ public sealed class UserP2pRuntime : IAsyncDisposable
         _ = Task.Run(() => HandleInviteAsync(invite, token), token);
     }
 
-    private static async Task InviteReceiveLoopAsync(ITransport transport, InviteTransceiver transceiver,
+    private async Task InviteReceiveLoopAsync(ITransport transport, InviteTransceiver transceiver,
         CancellationToken cancellationToken)
     {
         try
         {
             await foreach (var msg in transport.Inbound.ReadAllAsync(cancellationToken).ConfigureAwait(false))
-                transceiver.HandleIncoming(msg);
+            {
+                if (IsGroupInviteFrame(msg.Payload.Span))
+                    _ = Task.Run(() => HandleGroupInviteAsync(msg.Payload, msg.RemoteAddress), cancellationToken);
+                else
+                    transceiver.HandleIncoming(msg);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -700,8 +708,8 @@ public sealed class UserP2pRuntime : IAsyncDisposable
 
     /// <summary>
     ///     Data-port receive loop. Host-provided transports (e.g. LoRa/Meshtastic) multiplex chat frames and
-    ///     invite frames (0x30) on one channel: invites are routed to <see cref="HandleAdditionalInviteAsync" />
-    ///     instead of the handshake/cipher multiplexer, which would drop them.
+    ///     invite frames (0x30 / 0x34) on one channel: invites are routed to
+    ///     <see cref="HandleAdditionalInviteAsync" /> instead of the handshake/cipher multiplexer, which would drop them.
     /// </summary>
     private async Task DataPortReceiveLoopAsync(ITransport transport, DataPortMultiplexer multiplexer,
         CancellationToken cancellationToken)
@@ -725,7 +733,48 @@ public sealed class UserP2pRuntime : IAsyncDisposable
     private static bool IsInviteFromAdditionalTransport(ITransport transport, TransportReceiveMessage msg) =>
         transport.Kind is not (TransportKind.Udp or TransportKind.Bluetooth)
         && msg.Payload.Length > 0
-        && msg.Payload.Span[0] == ChatInviteCodec.FrameChatInvite;
+        && (msg.Payload.Span[0] == ChatInviteCodec.FrameChatInvite
+            || msg.Payload.Span[0] == GroupInviteCodec.FrameGroupInvite);
+
+    private static bool IsGroupInviteFrame(ReadOnlySpan<byte> payload) =>
+        payload.Length > 0 && payload[0] == GroupInviteCodec.FrameGroupInvite;
+
+    private async Task HandleGroupInviteAsync(ReadOnlyMemory<byte> payload, TransportAddress remoteAddress)
+    {
+        try
+        {
+            if (IsOwnInviteDatagram(remoteAddress))
+                return;
+
+            var accepted = await IncomingGroupInviteHandler.TryValidateAsync(payload, _auth, _chats)
+                .ConfigureAwait(false);
+            if (accepted == null)
+                return;
+
+            _logger.LogInformation(
+                "Incoming group invite for {GroupId} from {Peer} via transport kind {Kind}",
+                accepted.Invite.GroupId.ToString("N"),
+                accepted.InviterNetworkIdShort,
+                remoteAddress.Kind);
+
+            try
+            {
+                IncomingGroupInvite?.Invoke(this, accepted);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "IncomingGroupInvite subscriber failed");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // ignore
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to handle group invite from kind {Kind}", remoteAddress.Kind);
+        }
+    }
 
     private async Task HandleInviteAsync(InviteMessage invite, CancellationToken cancellationToken)
     {
@@ -761,6 +810,12 @@ public sealed class UserP2pRuntime : IAsyncDisposable
     {
         try
         {
+            if (IsGroupInviteFrame(payload.Span))
+            {
+                await HandleGroupInviteAsync(payload, remoteAddress).ConfigureAwait(false);
+                return;
+            }
+
             await AcceptInviteCoreAsync(payload, remoteAddress, SendInviteReplyViaAdditionalTransportAsync,
                 CancellationToken.None).ConfigureAwait(false);
         }
@@ -780,6 +835,12 @@ public sealed class UserP2pRuntime : IAsyncDisposable
         Func<ReadOnlyMemory<byte>, TransportAddress, CancellationToken, Task>? sendInviteReplyAsync,
         CancellationToken cancellationToken)
     {
+        if (IsGroupInviteFrame(datagram.Span))
+        {
+            await HandleGroupInviteAsync(datagram, remoteAddress).ConfigureAwait(false);
+            return;
+        }
+
         if (!ChatInviteCodec.TryParse(datagram.Span, out var initiator, out _, out _, out _, out _))
         {
             _logger.LogTrace("Dropped a malformed invite frame from kind {Kind}", remoteAddress.Kind);
