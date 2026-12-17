@@ -24,6 +24,21 @@ public static class ApiRoutes
     public const string Messages = Prefix + "/messages";
     public const string MessageReceipts = Prefix + "/messages/receipts";
 
+    /// <summary>POST open ApproveMember quorum session (TRL-102).</summary>
+    public const string GroupsQuorumOpen = Prefix + "/groups/quorum/open";
+
+    /// <summary>POST encrypted vote + tally metadata (TRL-102).</summary>
+    public const string GroupsQuorumVote = Prefix + "/groups/quorum/vote";
+
+    /// <summary>GET quorum status by groupId + crId query (TRL-102).</summary>
+    public const string GroupsQuorumStatus = Prefix + "/groups/quorum/status";
+
+    /// <summary>POST upsert admission (owner bootstrap / explicit) (TRL-102).</summary>
+    public const string GroupsAdmission = Prefix + "/groups/admission";
+
+    /// <summary>GET admission for groupId + networkId query (TRL-102).</summary>
+    public const string GroupsAdmissionLookup = Prefix + "/groups/admission/lookup";
+
     public const string Blobs = Prefix + "/blobs";
 
     /// <summary>GET long-poll inbox: messages + chat requests for the caller's device.</summary>

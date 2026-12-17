@@ -438,6 +438,83 @@ public sealed class MessengerServerApiClient(
         await MessengerServerJson.EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task OpenGroupQuorumAsync(
+        OpenGroupQuorumRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNull(request);
+
+        using var response = await httpClient
+            .PostAsync(ApiRoutes.GroupsQuorumOpen, MessengerServerJson.ToJsonContent(request), cancellationToken)
+            .ConfigureAwait(false);
+
+        await MessengerServerJson.EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<GroupQuorumStatusDto> SubmitGroupVoteAsync(
+        SubmitGroupVoteRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNull(request);
+
+        using var response = await httpClient
+            .PostAsync(ApiRoutes.GroupsQuorumVote, MessengerServerJson.ToJsonContent(request), cancellationToken)
+            .ConfigureAwait(false);
+
+        return await MessengerServerJson
+            .ReadJsonAsync<GroupQuorumStatusDto>(response, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<GroupQuorumStatusDto> GetGroupQuorumStatusAsync(
+        string groupId,
+        string crId,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNullOrWhiteSpace(groupId);
+        Require.NotNullOrWhiteSpace(crId);
+
+        var url =
+            $"{ApiRoutes.GroupsQuorumStatus}?groupId={Uri.EscapeDataString(groupId.Trim())}" +
+            $"&crId={Uri.EscapeDataString(crId.Trim())}";
+        using var response = await httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
+
+        return await MessengerServerJson
+            .ReadJsonAsync<GroupQuorumStatusDto>(response, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task UpsertGroupAdmissionAsync(
+        UpsertGroupAdmissionRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNull(request);
+
+        using var response = await httpClient
+            .PostAsync(ApiRoutes.GroupsAdmission, MessengerServerJson.ToJsonContent(request), cancellationToken)
+            .ConfigureAwait(false);
+
+        await MessengerServerJson.EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<GroupAdmissionDto> GetGroupAdmissionAsync(
+        string groupId,
+        string networkId,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNullOrWhiteSpace(groupId);
+        Require.NotNullOrWhiteSpace(networkId);
+
+        var url =
+            $"{ApiRoutes.GroupsAdmissionLookup}?groupId={Uri.EscapeDataString(groupId.Trim())}" +
+            $"&networkId={Uri.EscapeDataString(networkId.Trim())}";
+        using var response = await httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
+
+        return await MessengerServerJson
+            .ReadJsonAsync<GroupAdmissionDto>(response, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
     /// <summary>Clears the stored JWT (logout / switch account).</summary>
     public void Logout() => session.Clear();
 }

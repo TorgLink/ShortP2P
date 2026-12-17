@@ -156,4 +156,29 @@ public interface IMessengerServerApi
     /// Rating changes are applied by the hourly antifraud service.
     /// </summary>
     Task ClaimBotAsync(ClaimBotRequest request, CancellationToken cancellationToken = default);
+
+    /// <summary>POST <see cref="ApiRoutes.GroupsQuorumOpen"/> — open ApproveMember quorum (TRL-102).</summary>
+    Task OpenGroupQuorumAsync(OpenGroupQuorumRequest request, CancellationToken cancellationToken = default);
+
+    /// <summary>POST <see cref="ApiRoutes.GroupsQuorumVote"/> — encrypted vote + tally metadata (TRL-102).</summary>
+    Task<GroupQuorumStatusDto> SubmitGroupVoteAsync(
+        SubmitGroupVoteRequest request,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>GET <see cref="ApiRoutes.GroupsQuorumStatus"/> — quorum status (TRL-102).</summary>
+    Task<GroupQuorumStatusDto> GetGroupQuorumStatusAsync(
+        string groupId,
+        string crId,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>POST <see cref="ApiRoutes.GroupsAdmission"/> — upsert admission (TRL-102).</summary>
+    Task UpsertGroupAdmissionAsync(
+        UpsertGroupAdmissionRequest request,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>GET <see cref="ApiRoutes.GroupsAdmissionLookup"/> — lookup admission (TRL-102).</summary>
+    Task<GroupAdmissionDto> GetGroupAdmissionAsync(
+        string groupId,
+        string networkId,
+        CancellationToken cancellationToken = default);
 }

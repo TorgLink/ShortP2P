@@ -1,3 +1,4 @@
+using ShortP2P.MessengerServer.Contracts.Dtos;
 using ShortP2P.MessengerServer.Domain;
 using ShortP2P.MessengerServer.UseCases.Abstractions;
 using ShortP2P.MessengerServer.UseCases.Inbox;
@@ -10,7 +11,8 @@ public sealed class SendMessageUseCase(
     IMessageCache messageCache,
     MessengerCacheOptions options,
     DeviceFanoutService fanout,
-    IInboxWaitService inboxWait)
+    IInboxWaitService inboxWait,
+    IGroupAdmissionStore? admissions = null)
 {
     public async Task ExecuteAsync(SendMessageCommand command, CancellationToken cancellationToken = default)
     {
@@ -19,6 +21,17 @@ public sealed class SendMessageUseCase(
         var targets = NormalizeTargets(raw);
         if (targets.Count == 0)
             throw UseCaseException.Validation("At least one tgtNetworkId is required.");
+
+        var groupId = string.IsNullOrWhiteSpace(raw.GroupId) ? null : raw.GroupId.Trim();
+        if (groupId != null && admissions != null)
+        {
+            var admission = await admissions
+                .GetAdmissionAsync(groupId, raw.SrcNetworkId.Trim(), cancellationToken)
+                .ConfigureAwait(false);
+            if (admission == null || admission.Status != GroupAdmissionStatusDto.Active)
+                throw UseCaseException.Forbidden(
+                    "Group put rejected: SrcNetworkId is not Active in the admission allowlist.");
+        }
 
         var message = new Message
         {
@@ -29,7 +42,8 @@ public sealed class SendMessageUseCase(
             CreatedUtc = raw.CreatedUtc,
             UpdatedUtc = raw.UpdatedUtc,
             EncryptedDataBase64 = raw.EncryptedDataBase64.Trim(),
-            RetentionClass = RetentionPolicy.Normalize(raw.RetentionClass)
+            RetentionClass = RetentionPolicy.Normalize(raw.RetentionClass),
+            GroupId = groupId
         };
 
         StorageAccess.EnsureAnyStoreEnabled(options);

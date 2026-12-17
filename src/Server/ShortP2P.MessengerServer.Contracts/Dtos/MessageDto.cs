@@ -29,4 +29,10 @@ public sealed class MessageDto
     /// Transparent retention tag: State=0, Ephemeral=1. Missing defaults to State on the server.
     /// </summary>
     public byte? RetentionClass { get; init; }
+
+    /// <summary>
+    /// Optional group id (N-format guid). When set, server admission gate applies (TRL-102):
+    /// non-Active Src is rejected for group CR/MSG puts.
+    /// </summary>
+    public string? GroupId { get; init; }
 }

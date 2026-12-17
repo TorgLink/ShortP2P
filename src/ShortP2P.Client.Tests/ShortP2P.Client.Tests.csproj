@@ -20,6 +20,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\ShortP2P.Client\ShortP2P.Client.csproj" />
+    <ProjectReference Include="..\Server\ShortP2P.MessengerServer.Contracts\ShortP2P.MessengerServer.Contracts.csproj" />
   </ItemGroup>
 
 </Project>

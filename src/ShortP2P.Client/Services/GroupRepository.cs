@@ -190,6 +190,7 @@ public sealed class GroupRepository(AppDatabase appDatabase)
         ListDueOutboxTargetsAsync(int maxRows, CancellationToken ct = default)
     {
         var now = DateTime.UtcNow.Ticks;
+        var messengerServer = GroupCrOutboxTargetKind.MessengerServer;
         return _db.ReadAsync(async conn =>
         {
             ct.ThrowIfCancellationRequested();
@@ -209,6 +210,10 @@ public sealed class GroupRepository(AppDatabase appDatabase)
             {
                 if (due.Count >= maxRows)
                     break;
+                // Only MessengerServer is delivered today; peer-kind placeholders must not
+                // consume the per-tick budget or starve real sends.
+                if (!string.Equals(t.TargetKind, messengerServer, StringComparison.Ordinal))
+                    continue;
                 var outbox = await conn.Table<GroupCrOutboxEntity>()
                     .Where(o => o.OutboxId == t.OutboxId)
                     .FirstOrDefaultAsync()
@@ -331,13 +336,16 @@ public sealed class GroupRepository(AppDatabase appDatabase)
     }
 
     /// <summary>
-    /// True when group CR outbox still has unfinished targets (or none at all),
-    /// or an outgoing local message is not yet Delivered.
+    /// True when a MessengerServer CR target is still Pending/Failed, or an outgoing
+    /// local message is still in flight (Pending/Sent). Peer-kind outbox placeholders
+    /// and terminal Failed messages do not pin the sync UI.
     /// </summary>
     public Task<bool> IsGroupSyncIncompleteAsync(int userId, string groupId, CancellationToken ct = default)
     {
         var sent = (int)GroupCrOutboxTargetStatus.Sent;
-        var delivered = GroupAggregateDeliveryStatusValues.Delivered;
+        var pendingMsg = GroupAggregateDeliveryStatusValues.Pending;
+        var sentMsg = GroupAggregateDeliveryStatusValues.Sent;
+        var messengerServer = GroupCrOutboxTargetKind.MessengerServer;
         return _db.ReadAsync(async conn =>
         {
             ct.ThrowIfCancellationRequested();
@@ -351,9 +359,13 @@ public sealed class GroupRepository(AppDatabase appDatabase)
                     .Where(t => t.OutboxId == outbox.OutboxId)
                     .ToListAsync()
                     .ConfigureAwait(false);
-                if (targets.Count == 0)
-                    return true;
-                if (targets.Any(t => t.Status != sent))
+                var serverTargets = targets
+                    .Where(t => string.Equals(t.TargetKind, messengerServer, StringComparison.Ordinal))
+                    .ToList();
+                // Local-only outbox (no servers yet) is complete for UI purposes.
+                if (serverTargets.Count == 0)
+                    continue;
+                if (serverTargets.Any(t => t.Status != sent))
                     return true;
             }
 
@@ -361,7 +373,8 @@ public sealed class GroupRepository(AppDatabase appDatabase)
                 .Where(m => m.UserId == userId && m.GroupId == groupId && m.IsOutgoing)
                 .ToListAsync()
                 .ConfigureAwait(false);
-            return messages.Any(m => m.DeliveryStatus != delivered);
+            return messages.Any(m =>
+                m.DeliveryStatus == pendingMsg || m.DeliveryStatus == sentMsg);
         });
     }
 }

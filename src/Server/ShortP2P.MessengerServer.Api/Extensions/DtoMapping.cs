@@ -58,7 +58,8 @@ public static class DtoMapping
             CreatedUtc = DateTime.SpecifyKind(dto.CreatedUtc, DateTimeKind.Utc),
             UpdatedUtc = DateTime.SpecifyKind(dto.UpdatedUtc, DateTimeKind.Utc),
             EncryptedDataBase64 = dto.EncryptedDataBase64,
-            RetentionClass = RetentionPolicy.Normalize(dto.RetentionClass)
+            RetentionClass = RetentionPolicy.Normalize(dto.RetentionClass),
+            GroupId = string.IsNullOrWhiteSpace(dto.GroupId) ? null : dto.GroupId.Trim()
         };
     }
 
@@ -71,7 +72,8 @@ public static class DtoMapping
         CreatedUtc = message.CreatedUtc,
         UpdatedUtc = message.UpdatedUtc,
         EncryptedDataBase64 = message.EncryptedDataBase64,
-        RetentionClass = (byte)message.RetentionClass
+        RetentionClass = (byte)message.RetentionClass,
+        GroupId = message.GroupId
     };
 
     public static ChatDto ToDto(this Chat chat) => new()

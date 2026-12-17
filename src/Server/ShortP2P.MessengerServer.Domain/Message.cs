@@ -30,6 +30,9 @@ public sealed class Message
     /// <summary>Transparent retention tag; missing/default is <see cref="RetentionClass.State"/>.</summary>
     public RetentionClass RetentionClass { get; init; } = RetentionClass.State;
 
+    /// <summary>Optional group id for admission gate (TRL-102). Null = classic 1:1 put.</summary>
+    public string? GroupId { get; init; }
+
     /// <summary>Resolved fan-out targets without consulting any server-side group roster.</summary>
     public IReadOnlyList<string> ResolveTargetNetworkIds()
     {
