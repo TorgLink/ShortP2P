@@ -23,6 +23,8 @@
     <Compile Include="..\ShortP2P.Client\Data\OutgoingServerMessageEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\MessengerServerEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\MessengerServerInactiveReason.cs" />
+    <Compile Include="..\ShortP2P.Client\Data\MessengerServerCertificateCacheEntity.cs" />
+    <Compile Include="..\ShortP2P.Client\Data\MessengerClientsCatalogCacheEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\GroupEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\GroupMemberEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\GroupCrChangeType.cs" />

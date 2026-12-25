@@ -21,7 +21,8 @@ public sealed class MemoryMessengerClientsCatalogCacheStore : IMessengerClientsC
         MessengerClientsCatalogCacheEntity entity,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(entity);
+        if (entity == null)
+            throw new ArgumentNullException(nameof(entity));
         cancellationToken.ThrowIfCancellationRequested();
         _rows[entity.UserId] = Clone(entity)!;
         return Task.CompletedTask;

@@ -199,7 +199,7 @@ public sealed class MessengerServerManager : IAsyncDisposable
     {
         var n = Math.Max(1, consecutiveRateLimits);
         var delay = n * Math.Exp(n / 2.0);
-        return Math.Clamp((int)Math.Ceiling(delay), 1, 60);
+        return Math.Min(60, Math.Max(1, (int)Math.Ceiling(delay)));
     }
 
     /// <summary>
