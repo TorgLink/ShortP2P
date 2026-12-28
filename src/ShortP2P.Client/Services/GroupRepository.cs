@@ -188,7 +188,7 @@ public sealed class GroupRepository(AppDatabase appDatabase)
 
     /// <summary>
     /// Enqueues a CR and applies the related local message projection change in one transaction.
-    /// Used by DeleteMessage: a tombstone or pending-delete marker must not diverge from its outbox row.
+    /// Used by DeleteMessage: a hard-delete marker or pending-delete flag must not diverge from its outbox row.
     /// Returns false when <paramref name="outbox"/> already exists for this user.
     /// </summary>
     public Task<bool> TryEnqueueOutboxAndUpsertLocalMessageAsync(
@@ -235,6 +235,74 @@ public sealed class GroupRepository(AppDatabase appDatabase)
             return enqueued;
         });
     }
+
+    /// <summary>
+    /// Enqueues a DeleteMessage CR, physically removes the message row with its content,
+    /// and stores only the minimal hard-delete marker in the same transaction.
+    /// Returns false when <paramref name="outbox"/> already exists for this user.
+    /// </summary>
+    public Task<bool> TryEnqueueOutboxAndDeleteLocalMessageAsync(
+        GroupCrOutboxEntity outbox,
+        IReadOnlyList<GroupCrOutboxTargetEntity> targets,
+        GroupMessageDeletionEntity deletion,
+        CancellationToken ct = default)
+    {
+        if (outbox == null)
+            throw new ArgumentNullException(nameof(outbox));
+        if (targets == null)
+            throw new ArgumentNullException(nameof(targets));
+        if (deletion == null)
+            throw new ArgumentNullException(nameof(deletion));
+        return _db.WriteAsync(async conn =>
+        {
+            var enqueued = false;
+            await conn.RunInTransactionAsync(tx =>
+            {
+                ct.ThrowIfCancellationRequested();
+                var dup = tx.Table<GroupCrOutboxEntity>()
+                    .Where(o => o.UserId == outbox.UserId && o.CrId == outbox.CrId)
+                    .FirstOrDefault();
+                if (dup != null)
+                    return;
+
+                tx.Insert(outbox);
+                foreach (var t in targets)
+                {
+                    t.OutboxId = outbox.OutboxId;
+                    tx.Insert(t);
+                }
+
+                var existing = tx.Table<GroupLocalMessageEntity>()
+                    .Where(m =>
+                        m.UserId == outbox.UserId &&
+                        m.GroupId == outbox.GroupId &&
+                        m.MessageId == deletion.MessageId)
+                    .FirstOrDefault();
+                if (existing != null)
+                    tx.Delete(existing);
+
+                tx.InsertOrReplace(deletion);
+                enqueued = true;
+            }).ConfigureAwait(false);
+            return enqueued;
+        });
+    }
+
+    /// <summary>True when a hard-delete marker exists for this message.</summary>
+    public Task<bool> IsMessageDeletedAsync(
+        int userId,
+        string groupId,
+        string messageId,
+        CancellationToken ct = default) =>
+        _db.ReadAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var marker = await conn.Table<GroupMessageDeletionEntity>()
+                .Where(m => m.UserId == userId && m.GroupId == groupId && m.MessageId == messageId)
+                .FirstOrDefaultAsync()
+                .ConfigureAwait(false);
+            return marker != null;
+        });
 
     public Task<IReadOnlyList<(GroupCrOutboxEntity Outbox, GroupCrOutboxTargetEntity Target)>>
         ListDueOutboxTargetsAsync(int maxRows, CancellationToken ct = default)
@@ -374,7 +442,6 @@ public sealed class GroupRepository(AppDatabase appDatabase)
                 .Where(m =>
                     m.UserId == userId &&
                     m.IsOutgoing &&
-                    !m.IsDeleted &&
                     m.DeliveryStatus == pending)
                 .ToListAsync()
                 .ConfigureAwait(false);
@@ -421,7 +488,7 @@ public sealed class GroupRepository(AppDatabase appDatabase)
             }
 
             var messages = await conn.Table<GroupLocalMessageEntity>()
-                .Where(m => m.UserId == userId && m.GroupId == groupId && m.IsOutgoing && !m.IsDeleted)
+                .Where(m => m.UserId == userId && m.GroupId == groupId && m.IsOutgoing)
                 .ToListAsync()
                 .ConfigureAwait(false);
             return messages.Any(m =>

@@ -166,6 +166,8 @@ public sealed class AppDatabase
         await connection.CreateTableAsync<GroupCrOutboxEntity>().ConfigureAwait(false);
         await connection.CreateTableAsync<GroupCrOutboxTargetEntity>().ConfigureAwait(false);
         await connection.CreateTableAsync<GroupLocalMessageEntity>().ConfigureAwait(false);
+        await connection.CreateTableAsync<GroupMessageDeletionEntity>().ConfigureAwait(false);
+        await MigrateGroupSoftDeletesToHardDeletesAsync(connection).ConfigureAwait(false);
 
         try
         {
@@ -294,6 +296,30 @@ public sealed class AppDatabase
         catch
         {
             // column already exists
+        }
+    }
+
+    /// <summary>
+    /// TRL-107 switched from a soft-deleted message row to physical row deletion plus
+    /// a separate minimal marker. Move any rows written by an earlier feature build.
+    /// </summary>
+    private static async Task MigrateGroupSoftDeletesToHardDeletesAsync(SQLiteAsyncConnection connection)
+    {
+        try
+        {
+            await connection.ExecuteAsync(
+                    "INSERT OR REPLACE INTO group_message_deletions " +
+                    "(MessageId, UserId, GroupId, DeletedUtcTicks, DeletedByNetworkId, DeleteCrId) " +
+                    "SELECT MessageId, UserId, GroupId, DeletedUtcTicks, DeletedByNetworkId, DeleteCrId " +
+                    "FROM group_local_messages WHERE IsDeleted <> 0")
+                .ConfigureAwait(false);
+            await connection.ExecuteAsync(
+                    "DELETE FROM group_local_messages WHERE IsDeleted <> 0")
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            // Fresh schema has no IsDeleted column; nothing to migrate.
         }
     }
 
