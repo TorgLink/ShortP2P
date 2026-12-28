@@ -186,6 +186,56 @@ public sealed class GroupRepository(AppDatabase appDatabase)
         });
     }
 
+    /// <summary>
+    /// Enqueues a CR and applies the related local message projection change in one transaction.
+    /// Used by DeleteMessage: a tombstone or pending-delete marker must not diverge from its outbox row.
+    /// Returns false when <paramref name="outbox"/> already exists for this user.
+    /// </summary>
+    public Task<bool> TryEnqueueOutboxAndUpsertLocalMessageAsync(
+        GroupCrOutboxEntity outbox,
+        IReadOnlyList<GroupCrOutboxTargetEntity> targets,
+        GroupLocalMessageEntity message,
+        CancellationToken ct = default)
+    {
+        if (outbox == null)
+            throw new ArgumentNullException(nameof(outbox));
+        if (targets == null)
+            throw new ArgumentNullException(nameof(targets));
+        if (message == null)
+            throw new ArgumentNullException(nameof(message));
+        return _db.WriteAsync(async conn =>
+        {
+            var enqueued = false;
+            await conn.RunInTransactionAsync(tx =>
+            {
+                ct.ThrowIfCancellationRequested();
+                var dup = tx.Table<GroupCrOutboxEntity>()
+                    .Where(o => o.UserId == outbox.UserId && o.CrId == outbox.CrId)
+                    .FirstOrDefault();
+                if (dup != null)
+                    return;
+
+                tx.Insert(outbox);
+                foreach (var t in targets)
+                {
+                    t.OutboxId = outbox.OutboxId;
+                    tx.Insert(t);
+                }
+
+                var existing = tx.Table<GroupLocalMessageEntity>()
+                    .Where(m => m.UserId == message.UserId && m.MessageId == message.MessageId)
+                    .FirstOrDefault();
+                if (existing == null)
+                    tx.Insert(message);
+                else
+                    tx.Update(message);
+
+                enqueued = true;
+            }).ConfigureAwait(false);
+            return enqueued;
+        });
+    }
+
     public Task<IReadOnlyList<(GroupCrOutboxEntity Outbox, GroupCrOutboxTargetEntity Target)>>
         ListDueOutboxTargetsAsync(int maxRows, CancellationToken ct = default)
     {
@@ -324,6 +374,7 @@ public sealed class GroupRepository(AppDatabase appDatabase)
                 .Where(m =>
                     m.UserId == userId &&
                     m.IsOutgoing &&
+                    !m.IsDeleted &&
                     m.DeliveryStatus == pending)
                 .ToListAsync()
                 .ConfigureAwait(false);
@@ -370,7 +421,7 @@ public sealed class GroupRepository(AppDatabase appDatabase)
             }
 
             var messages = await conn.Table<GroupLocalMessageEntity>()
-                .Where(m => m.UserId == userId && m.GroupId == groupId && m.IsOutgoing)
+                .Where(m => m.UserId == userId && m.GroupId == groupId && m.IsOutgoing && !m.IsDeleted)
                 .ToListAsync()
                 .ConfigureAwait(false);
             return messages.Any(m =>

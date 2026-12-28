@@ -11,4 +11,7 @@ public static class GroupCrChangeType
     public const string AddMember = "AddMember";
     public const string BanMember = "BanMember";
     public const string UnbanMember = "UnbanMember";
+
+    /// <summary>Delete a group message through the CR path (TRL-107).</summary>
+    public const string DeleteMessage = "DeleteMessage";
 }

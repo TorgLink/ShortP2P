@@ -46,4 +46,28 @@ public sealed class GroupLocalMessageEntity
     public long LastAttemptUtcTicks { get; set; }
 
     public string? LastError { get; set; }
+
+    /// <summary>True after an accepted author edit (TRL-107).</summary>
+    public bool IsEdited { get; set; }
+
+    /// <summary>UTC ticks of the latest accepted edit; 0 when never edited.</summary>
+    public long EditedUtcTicks { get; set; }
+
+    /// <summary>Id of the latest accepted edit operation (GUID N), for deduplication.</summary>
+    public string? EditId { get; set; }
+
+    /// <summary>True after an accepted deletion. Content fields are cleared and the row is a tombstone.</summary>
+    [Indexed]
+    public bool IsDeleted { get; set; }
+
+    /// <summary>UTC ticks of the accepted deletion; 0 when not deleted.</summary>
+    public long DeletedUtcTicks { get; set; }
+
+    public string? DeletedByNetworkId { get; set; }
+
+    /// <summary>Id of the accepted DeleteMessage CR (GUID N).</summary>
+    public string? DeleteCrId { get; set; }
+
+    /// <summary>Id of an open moderation DeleteMessage CR (GUID N); content stays until acceptance.</summary>
+    public string? PendingDeleteCrId { get; set; }
 }
