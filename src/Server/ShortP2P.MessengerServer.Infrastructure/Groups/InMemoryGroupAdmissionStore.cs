@@ -62,7 +62,8 @@ public sealed class InMemoryGroupAdmissionStore : IGroupAdmissionStore
         var changeType = string.IsNullOrWhiteSpace(request.ChangeType)
             ? "ApproveMember"
             : request.ChangeType.Trim();
-        if (changeType is not ("ApproveMember" or "DeleteMessage"))
+        if (changeType is not ("ApproveMember" or "DeleteMessage" or "BanMember"
+            or "UnbanMember" or "SetAttachmentPolicy" or "AddMember"))
             throw UseCaseException.Validation("Unsupported quorum changeType.");
         var target = changeType == "ApproveMember"
             ? RequireId(request.TargetNetworkId, "targetNetworkId")

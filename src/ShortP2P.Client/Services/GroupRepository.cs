@@ -413,6 +413,47 @@ public sealed class GroupRepository(AppDatabase appDatabase)
                 await conn.DeleteAsync(row).ConfigureAwait(false);
         });
 
+    public Task UpsertPendingActionAsync(
+        GroupPendingActionEntity pending,
+        CancellationToken ct = default)
+    {
+        if (pending == null)
+            throw new ArgumentNullException(nameof(pending));
+        return _db.WriteAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            await conn.InsertOrReplaceAsync(pending).ConfigureAwait(false);
+        });
+    }
+
+    public Task<IReadOnlyList<GroupPendingActionEntity>> ListPendingActionsAsync(
+        int userId,
+        CancellationToken ct = default) =>
+        _db.ReadAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var rows = await conn.Table<GroupPendingActionEntity>()
+                .Where(p => p.UserId == userId)
+                .ToListAsync()
+                .ConfigureAwait(false);
+            return (IReadOnlyList<GroupPendingActionEntity>)rows;
+        });
+
+    public Task DeletePendingActionAsync(
+        int userId,
+        string crId,
+        CancellationToken ct = default) =>
+        _db.WriteAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var row = await conn.Table<GroupPendingActionEntity>()
+                .Where(p => p.UserId == userId && p.CrId == crId)
+                .FirstOrDefaultAsync()
+                .ConfigureAwait(false);
+            if (row != null)
+                await conn.DeleteAsync(row).ConfigureAwait(false);
+        });
+
     /// <summary>
     /// Applies an accepted remote DeleteMessage CR: remove the live message row and
     /// store only the minimal marker, then drop the pending CR if one was tracked.

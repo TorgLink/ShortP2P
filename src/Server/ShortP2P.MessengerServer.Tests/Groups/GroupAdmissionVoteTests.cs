@@ -188,4 +188,33 @@ public class GroupAdmissionVoteTests
         Assert.Null(second.TargetAdmission);
         Assert.Null(await store.GetAdmissionAsync("g1", ""));
     }
+
+    [Theory]
+    [InlineData("BanMember", "target-1")]
+    [InlineData("UnbanMember", "target-2")]
+    [InlineData("SetAttachmentPolicy", null)]
+    [InlineData("AddMember", "target-3")]
+    public async Task AdditionalDeviceActions_UseQuorumWithoutCreatingAdmission(
+        string changeType,
+        string? targetNetworkId)
+    {
+        var store = new InMemoryGroupAdmissionStore();
+        await store.OpenQuorumAsync(new OpenGroupQuorumRequest
+        {
+            GroupId = "g1",
+            CrId = "action-" + changeType,
+            InitiatorNetworkId = "owner",
+            ChangeType = changeType,
+            TargetNetworkId = targetNetworkId,
+            EligibleVoterNetworkIds = [],
+            CreatedUtc = DateTime.UtcNow
+        });
+
+        var status = await store.GetQuorumStatusAsync("g1", "action-" + changeType);
+        Assert.NotNull(status);
+        Assert.True(status!.QuorumMet);
+        Assert.Null(status.TargetAdmission);
+        if (!string.IsNullOrWhiteSpace(targetNetworkId))
+            Assert.Null(await store.GetAdmissionAsync("g1", targetNetworkId));
+    }
 }
