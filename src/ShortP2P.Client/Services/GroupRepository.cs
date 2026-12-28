@@ -304,6 +304,99 @@ public sealed class GroupRepository(AppDatabase appDatabase)
             return marker != null;
         });
 
+    public Task<IReadOnlyList<GroupCrOutboxEntity>> ListOutboxesByChangeTypeAsync(
+        int userId,
+        string changeType,
+        CancellationToken ct = default) =>
+        _db.ReadAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var rows = await conn.Table<GroupCrOutboxEntity>()
+                .Where(o => o.UserId == userId && o.ChangeType == changeType)
+                .ToListAsync()
+                .ConfigureAwait(false);
+            return (IReadOnlyList<GroupCrOutboxEntity>)rows;
+        });
+
+    public Task UpsertPendingDeleteCrAsync(
+        GroupPendingDeleteCrEntity pending,
+        CancellationToken ct = default)
+    {
+        if (pending == null)
+            throw new ArgumentNullException(nameof(pending));
+        return _db.WriteAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            await conn.InsertOrReplaceAsync(pending).ConfigureAwait(false);
+        });
+    }
+
+    public Task<IReadOnlyList<GroupPendingDeleteCrEntity>> ListPendingDeleteCrsAsync(
+        int userId,
+        CancellationToken ct = default) =>
+        _db.ReadAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var rows = await conn.Table<GroupPendingDeleteCrEntity>()
+                .Where(p => p.UserId == userId)
+                .ToListAsync()
+                .ConfigureAwait(false);
+            return (IReadOnlyList<GroupPendingDeleteCrEntity>)rows;
+        });
+
+    public Task DeletePendingDeleteCrAsync(
+        int userId,
+        string crId,
+        CancellationToken ct = default) =>
+        _db.WriteAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var row = await conn.Table<GroupPendingDeleteCrEntity>()
+                .Where(p => p.UserId == userId && p.CrId == crId)
+                .FirstOrDefaultAsync()
+                .ConfigureAwait(false);
+            if (row != null)
+                await conn.DeleteAsync(row).ConfigureAwait(false);
+        });
+
+    /// <summary>
+    /// Applies an accepted remote DeleteMessage CR: remove the live message row and
+    /// store only the minimal marker, then drop the pending CR if one was tracked.
+    /// </summary>
+    public Task ApplyIncomingHardDeleteAsync(
+        GroupMessageDeletionEntity deletion,
+        string? acceptedCrId,
+        CancellationToken ct = default)
+    {
+        if (deletion == null)
+            throw new ArgumentNullException(nameof(deletion));
+        return _db.WriteAsync(async conn =>
+        {
+            await conn.RunInTransactionAsync(tx =>
+            {
+                ct.ThrowIfCancellationRequested();
+                var existing = tx.Table<GroupLocalMessageEntity>()
+                    .Where(m =>
+                        m.UserId == deletion.UserId &&
+                        m.GroupId == deletion.GroupId &&
+                        m.MessageId == deletion.MessageId)
+                    .FirstOrDefault();
+                if (existing != null)
+                    tx.Delete(existing);
+                tx.InsertOrReplace(deletion);
+
+                if (!string.IsNullOrWhiteSpace(acceptedCrId))
+                {
+                    var pending = tx.Table<GroupPendingDeleteCrEntity>()
+                        .Where(p => p.UserId == deletion.UserId && p.CrId == acceptedCrId)
+                        .FirstOrDefault();
+                    if (pending != null)
+                        tx.Delete(pending);
+                }
+            }).ConfigureAwait(false);
+        });
+    }
+
     public Task<IReadOnlyList<(GroupCrOutboxEntity Outbox, GroupCrOutboxTargetEntity Target)>>
         ListDueOutboxTargetsAsync(int maxRows, CancellationToken ct = default)
     {

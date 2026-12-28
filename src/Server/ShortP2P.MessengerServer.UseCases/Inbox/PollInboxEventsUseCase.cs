@@ -62,6 +62,20 @@ public sealed class PollInboxEventsUseCase(
         var messageList = await ListMessagesForDeviceAsync(caller, deviceId, cancellationToken).ConfigureAwait(false);
         messageList = messageList
             .Where(m => RetentionPolicy.IsWithinRetention(m, nowUtc, opts))
+            .Select(m => new Message
+            {
+                MessageId = m.MessageId,
+                SrcNetworkId = m.SrcNetworkId,
+                // Each inbox row is addressed to the polling NetworkId, even when the
+                // stored message has a multi-target expand list (TRL-107 group fan-out).
+                TgtNetworkId = caller,
+                TgtNetworkIds = m.TgtNetworkIds,
+                CreatedUtc = m.CreatedUtc,
+                UpdatedUtc = m.UpdatedUtc,
+                EncryptedDataBase64 = m.EncryptedDataBase64,
+                RetentionClass = m.RetentionClass,
+                GroupId = m.GroupId
+            })
             .ToArray();
 
         var requests = await chatRequests

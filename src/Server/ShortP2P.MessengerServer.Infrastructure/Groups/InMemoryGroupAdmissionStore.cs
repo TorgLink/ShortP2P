@@ -59,7 +59,14 @@ public sealed class InMemoryGroupAdmissionStore : IGroupAdmissionStore
         var g = RequireId(request.GroupId, "groupId");
         var cr = RequireId(request.CrId, "crId");
         var initiator = RequireId(request.InitiatorNetworkId, "initiatorNetworkId");
-        var target = RequireId(request.TargetNetworkId, "targetNetworkId");
+        var changeType = string.IsNullOrWhiteSpace(request.ChangeType)
+            ? "ApproveMember"
+            : request.ChangeType.Trim();
+        if (changeType is not ("ApproveMember" or "DeleteMessage"))
+            throw UseCaseException.Validation("Unsupported quorum changeType.");
+        var target = changeType == "ApproveMember"
+            ? RequireId(request.TargetNetworkId, "targetNetworkId")
+            : (request.TargetNetworkId?.Trim() ?? "");
 
         var eligible = (request.EligibleVoterNetworkIds ?? [])
             .Where(x => !string.IsNullOrWhiteSpace(x))
@@ -84,6 +91,7 @@ public sealed class InMemoryGroupAdmissionStore : IGroupAdmissionStore
                 CrId = cr,
                 InitiatorNetworkId = initiator,
                 TargetNetworkId = target,
+                ChangeType = changeType,
                 EligibleVoters = eligible,
                 CreatedUtc = created,
                 Votes = new Dictionary<string, VoteRow>(StringComparer.Ordinal)
@@ -176,6 +184,8 @@ public sealed class InMemoryGroupAdmissionStore : IGroupAdmissionStore
     private void ApplyQuorumMetLocked(QuorumSession session)
     {
         session.Applied = true;
+        if (!string.Equals(session.ChangeType, "ApproveMember", StringComparison.Ordinal))
+            return;
         var admissionKey = AdmissionKey(session.GroupId, session.TargetNetworkId);
         _admissions[admissionKey] = new GroupAdmissionDto
         {
@@ -196,12 +206,16 @@ public sealed class InMemoryGroupAdmissionStore : IGroupAdmissionStore
         var approves = session.Votes.Values.Count(v => v.Approve);
         var expired = session.Expired || IsExpired(session);
         var met = !expired && GroupQuorumRules.IsQuorumMet(n, approves);
-        _admissions.TryGetValue(AdmissionKey(session.GroupId, session.TargetNetworkId), out var admission);
+        GroupAdmissionDto? admission = null;
+        if (!string.IsNullOrWhiteSpace(session.TargetNetworkId))
+            _admissions.TryGetValue(AdmissionKey(session.GroupId, session.TargetNetworkId), out admission);
         return new GroupQuorumStatusDto
         {
             GroupId = session.GroupId,
             CrId = session.CrId,
-            TargetNetworkId = session.TargetNetworkId,
+            TargetNetworkId = string.IsNullOrWhiteSpace(session.TargetNetworkId)
+                ? null
+                : session.TargetNetworkId,
             EligibleVoters = n,
             RequiredApprovals = required,
             ApproveVotes = approves,
@@ -224,6 +238,7 @@ public sealed class InMemoryGroupAdmissionStore : IGroupAdmissionStore
         public required string CrId { get; init; }
         public required string InitiatorNetworkId { get; init; }
         public required string TargetNetworkId { get; init; }
+        public required string ChangeType { get; init; }
         public required string[] EligibleVoters { get; init; }
         public required DateTime CreatedUtc { get; init; }
         public required Dictionary<string, VoteRow> Votes { get; init; }

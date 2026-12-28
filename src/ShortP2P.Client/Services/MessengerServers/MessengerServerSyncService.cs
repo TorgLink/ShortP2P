@@ -127,6 +127,12 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
     /// </summary>
     public Func<ReadOnlyMemory<byte>, CancellationToken, Task>? IncomingGroupInviteWire { get; set; }
 
+    /// <summary>
+    /// Optional: opaque group message/CR payload delivered by a multi-target server put.
+    /// The group layer validates the payload and applies it to the local group state.
+    /// </summary>
+    public Func<IncomingGroupPayload, CancellationToken, Task<bool>>? IncomingGroupPayload { get; set; }
+
     /// <summary>Optional: traffic quality for GET /bots discovery throttle (defaults to Normal).</summary>
     public Func<TrafficQualityMode>? TrafficQualityProvider { get; set; }
 
@@ -2705,6 +2711,40 @@ public sealed class MessengerServerSyncService : IAsyncDisposable
             cancellationToken.ThrowIfCancellationRequested();
             if (!ChatRepository.PeerNetworkIdsEqual(message.TgtNetworkId, user.NetworkIdShort))
                 continue;
+
+            if (!string.IsNullOrWhiteSpace(message.GroupId))
+            {
+                var accepted = false;
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(message.EncryptedDataBase64))
+                    {
+                        var groupPayload = Convert.FromBase64String(message.EncryptedDataBase64.Trim());
+                        var callback = IncomingGroupPayload;
+                        if (callback != null)
+                        {
+                            accepted = await callback(new IncomingGroupPayload
+                            {
+                                GroupId = message.GroupId.Trim(),
+                                ServerMessageId = message.MessageId,
+                                SenderNetworkId = message.SrcNetworkId.Trim(),
+                                Payload = groupPayload,
+                                CreatedUtc = message.CreatedUtc.Kind == DateTimeKind.Utc
+                                    ? message.CreatedUtc
+                                    : DateTime.SpecifyKind(message.CreatedUtc, DateTimeKind.Utc)
+                            }, cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "Incoming group payload {MessageId} failed", message.MessageId);
+                }
+
+                await AckInboxMessageAsync(connection, message.MessageId, accepted, cancellationToken)
+                    .ConfigureAwait(false);
+                continue;
+            }
 
             _logger.LogDebug(
                 "Receive server message {MessageId} from={Src} to={Tgt} on {BaseUrl}",

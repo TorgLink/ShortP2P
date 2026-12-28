@@ -147,4 +147,45 @@ public class GroupAdmissionVoteTests
         Assert.True(status.QuorumMet);
         Assert.Equal(1, status.ApproveVotes);
     }
+
+    [Fact]
+    public async Task DeleteMessageQuorum_UsesVotesWithoutCreatingAdmission()
+    {
+        var store = new InMemoryGroupAdmissionStore();
+        await store.OpenQuorumAsync(new OpenGroupQuorumRequest
+        {
+            GroupId = "g1",
+            CrId = "delete-1",
+            InitiatorNetworkId = "owner",
+            ChangeType = "DeleteMessage",
+            EligibleVoterNetworkIds = ["a", "b", "c"],
+            CreatedUtc = DateTime.UtcNow
+        });
+
+        var first = await store.SubmitVoteAsync(new SubmitGroupVoteRequest
+        {
+            GroupId = "g1",
+            CrId = "delete-1",
+            VoterNetworkId = "a",
+            Approve = true,
+            EncryptedVoteBase64 = Convert.ToBase64String([1, 2, 3]),
+            CreatedUtc = DateTime.UtcNow
+        });
+        Assert.False(first.QuorumMet);
+
+        var second = await store.SubmitVoteAsync(new SubmitGroupVoteRequest
+        {
+            GroupId = "g1",
+            CrId = "delete-1",
+            VoterNetworkId = "b",
+            Approve = true,
+            EncryptedVoteBase64 = Convert.ToBase64String([4, 5, 6]),
+            CreatedUtc = DateTime.UtcNow
+        });
+
+        Assert.True(second.QuorumMet);
+        Assert.Null(second.TargetNetworkId);
+        Assert.Null(second.TargetAdmission);
+        Assert.Null(await store.GetAdmissionAsync("g1", ""));
+    }
 }
