@@ -35,6 +35,7 @@
     <Compile Include="..\ShortP2P.Client\Data\GroupLocalMessageEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\GroupMessageDeletionEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\GroupPendingDeleteCrEntity.cs" />
+    <Compile Include="..\ShortP2P.Client\Data\GroupPendingVoteEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\BotVersionEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\PeerBlacklistEntity.cs" />
     <Compile Include="..\ShortP2P.Client\Data\PeerProfileEntity.cs" />

@@ -168,6 +168,7 @@ public sealed class AppDatabase
         await connection.CreateTableAsync<GroupLocalMessageEntity>().ConfigureAwait(false);
         await connection.CreateTableAsync<GroupMessageDeletionEntity>().ConfigureAwait(false);
         await connection.CreateTableAsync<GroupPendingDeleteCrEntity>().ConfigureAwait(false);
+        await connection.CreateTableAsync<GroupPendingVoteEntity>().ConfigureAwait(false);
         await MigrateGroupSoftDeletesToHardDeletesAsync(connection).ConfigureAwait(false);
 
         try

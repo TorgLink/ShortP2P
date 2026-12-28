@@ -359,6 +359,60 @@ public sealed class GroupRepository(AppDatabase appDatabase)
                 await conn.DeleteAsync(row).ConfigureAwait(false);
         });
 
+    public Task UpsertPendingVoteAsync(
+        GroupPendingVoteEntity vote,
+        CancellationToken ct = default)
+    {
+        if (vote == null)
+            throw new ArgumentNullException(nameof(vote));
+        return _db.WriteAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            await conn.InsertOrReplaceAsync(vote).ConfigureAwait(false);
+        });
+    }
+
+    public Task<IReadOnlyList<GroupPendingVoteEntity>> ListPendingVotesAsync(
+        int userId,
+        CancellationToken ct = default) =>
+        _db.ReadAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var rows = await conn.Table<GroupPendingVoteEntity>()
+                .Where(v => v.UserId == userId)
+                .ToListAsync()
+                .ConfigureAwait(false);
+            return (IReadOnlyList<GroupPendingVoteEntity>)rows;
+        });
+
+    public Task<GroupPendingVoteEntity?> GetPendingVoteAsync(
+        int userId,
+        string crId,
+        CancellationToken ct = default) =>
+        _db.ReadAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            return await conn.Table<GroupPendingVoteEntity>()
+                .Where(v => v.UserId == userId && v.CrId == crId)
+                .FirstOrDefaultAsync()
+                .ConfigureAwait(false);
+        });
+
+    public Task DeletePendingVoteAsync(
+        int userId,
+        string crId,
+        CancellationToken ct = default) =>
+        _db.WriteAsync(async conn =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var row = await conn.Table<GroupPendingVoteEntity>()
+                .Where(v => v.UserId == userId && v.CrId == crId)
+                .FirstOrDefaultAsync()
+                .ConfigureAwait(false);
+            if (row != null)
+                await conn.DeleteAsync(row).ConfigureAwait(false);
+        });
+
     /// <summary>
     /// Applies an accepted remote DeleteMessage CR: remove the live message row and
     /// store only the minimal marker, then drop the pending CR if one was tracked.
