@@ -58,6 +58,30 @@ public static class ApiRoutes
     /// <summary>GET anonymous liveness ping (200 OK).</summary>
     public const string ServerTechPing = Prefix + "/server-tech/ping";
 
+    /// <summary>GET anonymous UDP relay capacity snapshot for voice calls (experimental).</summary>
+    public const string ServerTechRelayCapacity = Prefix + "/server-tech/relay-capacity";
+
+    /// <summary>POST voice-call invite (experimental server-relay slice).</summary>
+    public const string CallInvite = Prefix + "/calls/invite";
+
+    /// <summary>GET pending voice-call invites for the authenticated caller.</summary>
+    public const string CallPending = Prefix + "/calls/pending";
+
+    /// <summary>POST accept a pending voice-call invite and reserve a relay.</summary>
+    public const string CallAccept = Prefix + "/calls/accept";
+
+    /// <summary>POST reject a pending voice-call invite.</summary>
+    public const string CallReject = Prefix + "/calls/reject";
+
+    /// <summary>GET current state of one voice call for its participants.</summary>
+    public const string CallState = Prefix + "/calls/state";
+
+    /// <summary>POST end a voice call and release its relay.</summary>
+    public const string CallEnd = Prefix + "/calls/end";
+
+    /// <summary>POST change the symmetric target bitrate of an active voice call.</summary>
+    public const string CallRate = Prefix + "/calls/rate";
+
     /// <summary>GET anonymous health ping (200 OK).</summary>
     public const string HealthPing = Prefix + "/health/ping";
 

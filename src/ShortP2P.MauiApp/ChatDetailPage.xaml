@@ -5,6 +5,7 @@
              x:Class="ShortP2P.MauiApp.ChatDetailPage"
              Title="Chat">
     <ContentPage.ToolbarItems>
+        <ToolbarItem Text="Call" Order="Primary" Priority="0" Clicked="OnCallClicked" />
         <ToolbarItem x:Name="PathModeItem" Text="Путь: авто" Order="Primary" Priority="0" Clicked="OnPathModeClicked" />
         <ToolbarItem Text="Удалить" Order="Primary" Priority="1" Clicked="OnClearChatClicked" />
         <ToolbarItem Text="Image" Order="Primary" Priority="2" Clicked="OnAttachImageClicked" />

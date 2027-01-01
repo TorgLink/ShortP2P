@@ -1,4 +1,5 @@
 using ShortP2P.MessengerServer.Contracts.Dtos;
+using ShortP2P.MessengerServer.Contracts.Dtos.Calls;
 using ShortP2P.TrustSystem;
 
 namespace ShortP2P.MessengerServer.Contracts;
@@ -181,4 +182,40 @@ public interface IMessengerServerApi
         string groupId,
         string networkId,
         CancellationToken cancellationToken = default);
+
+    /// <summary>POST <see cref="ApiRoutes.CallInvite"/> — invite a user to a server-relayed call.</summary>
+    Task<CallStateResponse> InviteCallAsync(
+        CallInviteRequest request,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>GET <see cref="ApiRoutes.CallPending"/> — pending call invites for the current user.</summary>
+    Task<IReadOnlyList<CallInviteDto>> GetPendingCallsAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>POST <see cref="ApiRoutes.CallAccept"/> — accept a call and reserve a relay.</summary>
+    Task<CallStateResponse> AcceptCallAsync(
+        CallAcceptRequest request,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>POST <see cref="ApiRoutes.CallReject"/> — reject a pending call.</summary>
+    Task<CallStateResponse> RejectCallAsync(
+        CallRejectRequest request,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>GET <see cref="ApiRoutes.CallState"/> — current state of a call for one participant.</summary>
+    Task<CallStateResponse> GetCallStateAsync(
+        string callId,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>POST <see cref="ApiRoutes.CallEnd"/> — end the call and release the relay.</summary>
+    Task<CallStateResponse> EndCallAsync(
+        string callId,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>POST <see cref="ApiRoutes.CallRate"/> — propose a symmetric target bitrate.</summary>
+    Task<CallStateResponse> ChangeCallRateAsync(
+        CallRateChangeRequest request,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>GET <see cref="ApiRoutes.ServerTechRelayCapacity"/> — aggregate relay capacity snapshot.</summary>
+    Task<ServerRelayCapacityResponse> GetRelayCapacityAsync(CancellationToken cancellationToken = default);
 }

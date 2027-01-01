@@ -59,4 +59,10 @@ public sealed class P2pRoutingSettings
     ///     Default on. Does not replace the classic handshake when ML-KEM is unavailable (e.g. LoRa).
     /// </summary>
     public bool EnableMlKem { get; set; } = true;
+
+    /// <summary>
+    ///     On-device noise suppression for experimental voice calls. Acoustic echo cancellation is always on
+    ///     in the call audio engine; only noise suppression is configurable. Default: High.
+    /// </summary>
+    public VoiceNoiseSuppressionLevel VoiceNoiseSuppressionLevel { get; set; } = VoiceNoiseSuppressionLevel.High;
 }

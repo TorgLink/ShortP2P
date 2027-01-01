@@ -1,6 +1,7 @@
 using System.Text.Json.Serialization;
 using ShortP2P.MessengerServer.Api.DependencyInjection;
 using ShortP2P.MessengerServer.Api.Filters;
+using ShortP2P.MessengerServer.Api.Calls;
 using ShortP2P.MessengerServer.Api.Validation;
 using ShortP2P.MessengerServer.Auth.DependencyInjection;
 using ShortP2P.MessengerServer.Auth.LiteDB.DependencyInjection;
@@ -32,6 +33,8 @@ builder.Services.Configure<BotRateLimitOptions>(
     builder.Configuration.GetSection(BotRateLimitOptions.Section));
 builder.Services.Configure<ClientRateLimitOptions>(
     builder.Configuration.GetSection(ClientRateLimitOptions.Section));
+builder.Services.Configure<CallOptions>(
+    builder.Configuration.GetSection(CallOptions.Section));
 
 builder.Services.AddPersistence(builder.Configuration);
 builder.Services.AddHostPowersLiteDb(builder.Configuration);
@@ -44,6 +47,10 @@ builder.Services
 
 builder.Services.AddServerCertificateReader();
 builder.Services.AddMessengerUseCases();
+builder.Services.AddSingleton<CallRelayHub>();
+builder.Services.AddSingleton<CallService>();
+builder.Services.AddHostedService<UdpCallRelayHostedService>();
+builder.Services.AddHostedService<CallCleanupHostedService>();
 builder.Services.AddMessengerFluentValidation();
 builder.Services.AddMessengerSwagger();
 builder.Services.AddScoped<PresenceTouchFilter>();

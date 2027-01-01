@@ -1,5 +1,6 @@
 using ShortP2P.MessengerServer.Contracts;
 using ShortP2P.MessengerServer.Contracts.Dtos;
+using ShortP2P.MessengerServer.Contracts.Dtos.Calls;
 using ShortP2P.TrustSystem;
 
 namespace ShortP2P.MessengerServer.Http;
@@ -512,6 +513,124 @@ public sealed class MessengerServerApiClient(
 
         return await MessengerServerJson
             .ReadJsonAsync<GroupAdmissionDto>(response, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<CallStateResponse> InviteCallAsync(
+        CallInviteRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNull(request);
+
+        using var response = await httpClient
+            .PostAsync(ApiRoutes.CallInvite, MessengerServerJson.ToJsonContent(request), cancellationToken)
+            .ConfigureAwait(false);
+
+        return await MessengerServerJson
+            .ReadJsonAsync<CallStateResponse>(response, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<CallInviteDto>> GetPendingCallsAsync(
+        CancellationToken cancellationToken = default)
+    {
+        using var response = await httpClient
+            .GetAsync(ApiRoutes.CallPending, cancellationToken)
+            .ConfigureAwait(false);
+
+        var list = await MessengerServerJson
+            .ReadJsonAsync<CallInviteDto[]>(response, cancellationToken)
+            .ConfigureAwait(false);
+
+        return list;
+    }
+
+    public async Task<CallStateResponse> AcceptCallAsync(
+        CallAcceptRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNull(request);
+
+        using var response = await httpClient
+            .PostAsync(ApiRoutes.CallAccept, MessengerServerJson.ToJsonContent(request), cancellationToken)
+            .ConfigureAwait(false);
+
+        return await MessengerServerJson
+            .ReadJsonAsync<CallStateResponse>(response, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<CallStateResponse> RejectCallAsync(
+        CallRejectRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNull(request);
+
+        using var response = await httpClient
+            .PostAsync(ApiRoutes.CallReject, MessengerServerJson.ToJsonContent(request), cancellationToken)
+            .ConfigureAwait(false);
+
+        return await MessengerServerJson
+            .ReadJsonAsync<CallStateResponse>(response, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<CallStateResponse> GetCallStateAsync(
+        string callId,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNullOrWhiteSpace(callId);
+
+        var url = $"{ApiRoutes.CallState}?callId={Uri.EscapeDataString(callId.Trim())}";
+        using var response = await httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
+
+        return await MessengerServerJson
+            .ReadJsonAsync<CallStateResponse>(response, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<CallStateResponse> EndCallAsync(
+        string callId,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNullOrWhiteSpace(callId);
+
+        using var response = await httpClient
+            .PostAsync(
+                ApiRoutes.CallEnd,
+                MessengerServerJson.ToJsonContent(new CallEndRequest { CallId = callId.Trim() }),
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        return await MessengerServerJson
+            .ReadJsonAsync<CallStateResponse>(response, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<CallStateResponse> ChangeCallRateAsync(
+        CallRateChangeRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNull(request);
+
+        using var response = await httpClient
+            .PostAsync(ApiRoutes.CallRate, MessengerServerJson.ToJsonContent(request), cancellationToken)
+            .ConfigureAwait(false);
+
+        return await MessengerServerJson
+            .ReadJsonAsync<CallStateResponse>(response, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<ServerRelayCapacityResponse> GetRelayCapacityAsync(
+        CancellationToken cancellationToken = default)
+    {
+        using var response = await httpClient
+            .GetAsync(ApiRoutes.ServerTechRelayCapacity, cancellationToken)
+            .ConfigureAwait(false);
+
+        return await MessengerServerJson
+            .ReadJsonAsync<ServerRelayCapacityResponse>(response, cancellationToken)
             .ConfigureAwait(false);
     }
 

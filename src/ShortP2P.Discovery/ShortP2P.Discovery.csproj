@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
     <ItemGroup>
         <PackageReference Include="Microsoft.EntityFrameworkCore" Version="$(MicrosoftEntityFrameworkCoreVersion)" />
@@ -21,6 +21,8 @@
         <Compile Include="..\ShortP2P.Client\LocalNetwork\LanBroadcastHelper.cs" Link="LocalNetwork\LanBroadcastHelper.cs" />
         <Compile Include="..\ShortP2P.Client\Qr\LocalIPv4Resolver.cs" Link="Qr\LocalIPv4Resolver.cs" />
         <Compile Include="..\ShortP2P.Client\Routing\P2pRoutingSettings.cs" Link="Routing\P2pRoutingSettings.cs" />
+        <Compile Include="..\ShortP2P.Client\Routing\VoiceNoiseSuppressionLevel.cs" Link="Routing\VoiceNoiseSuppressionLevel.cs" />
+        <Compile Include="..\ShortP2P.Client\Routing\VoiceNoiseSuppressionLevelExtensions.cs" Link="Routing\VoiceNoiseSuppressionLevelExtensions.cs" />
         <Compile Include="..\ShortP2P.Client\Routing\LinkTechnologyPreset.cs" Link="Routing\LinkTechnologyPreset.cs" />
         <Compile Include="..\ShortP2P.Client\Routing\TrafficQualityMode.cs" Link="Routing\TrafficQualityMode.cs" />
         <Compile Include="..\ShortP2P.Client\Routing\PresencePeerCapabilities.cs" Link="Routing\PresencePeerCapabilities.cs" />

@@ -74,6 +74,10 @@
     -->
     <ItemGroup Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'">
         <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.7.250909003" />
+        <!-- Experimental voice calls: on-device WebRTC APM (AEC+NS) via SoundFlow and Opus 48 kHz mono codec. -->
+        <PackageReference Include="Concentus" Version="2.2.2" />
+        <PackageReference Include="SoundFlow" Version="1.4.2" />
+        <PackageReference Include="SoundFlow.Extensions.WebRtc.Apm" Version="1.4.2" />
         <ProjectReference Include="..\ShortP2P.Transport.Bluetooth.Windows\ShortP2P.Transport.Bluetooth.Windows.csproj" />
     </ItemGroup>
 

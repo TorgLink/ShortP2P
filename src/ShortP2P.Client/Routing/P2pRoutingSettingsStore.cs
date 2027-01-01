@@ -21,6 +21,7 @@ public sealed class P2pRoutingSettingsStore(ISessionStorage storage)
     private const string KAdvertisedCaps = "p2p_advertised_caps";
     private const string KVisibleForSearch = "p2p_visible_for_search";
     private const string KEnableMlKem = "p2p_enable_mlkem";
+    private const string KVoiceNoiseSuppression = "p2p_voice_noise_suppression";
 
     private readonly ISessionStorage _storage = storage ?? throw new ArgumentNullException(nameof(storage));
 
@@ -70,6 +71,11 @@ public sealed class P2pRoutingSettingsStore(ISessionStorage storage)
         else
             s.EnableMlKem = true;
 
+        // Missing/unknown key → default High (the record default).
+        if (int.TryParse(await _storage.GetAsync(KVoiceNoiseSuppression).ConfigureAwait(false), out var voiceNs) &&
+            Enum.IsDefined(typeof(VoiceNoiseSuppressionLevel), voiceNs))
+            s.VoiceNoiseSuppressionLevel = (VoiceNoiseSuppressionLevel)voiceNs;
+
         return s;
     }
 
@@ -113,5 +119,7 @@ public sealed class P2pRoutingSettingsStore(ISessionStorage storage)
         await _storage.SetAsync(KAdvertisedCaps, ((ushort)caps).ToString()).ConfigureAwait(false);
         await _storage.SetAsync(KVisibleForSearch, settings.VisibleForSearch.ToString()).ConfigureAwait(false);
         await _storage.SetAsync(KEnableMlKem, settings.EnableMlKem.ToString()).ConfigureAwait(false);
+        await _storage.SetAsync(KVoiceNoiseSuppression, ((int)settings.VoiceNoiseSuppressionLevel).ToString())
+            .ConfigureAwait(false);
     }
 }

@@ -26,6 +26,7 @@ public class RoutingSettingsPage : ContentPage
     private readonly Entry _searchTimeoutMs = new() { Keyboard = Keyboard.Numeric };
     private readonly P2pRoutingSettingsStore _store;
     private readonly Switch _suggestBluetoothPairing = new();
+    private readonly Picker _voiceNoiseSuppression = new();
     private TrafficQualityMode _trafficQuality = TrafficQualityMode.Normal;
 
     public RoutingSettingsPage(P2pRoutingSettingsStore store, UserP2pRuntime runtime,
@@ -39,6 +40,8 @@ public class RoutingSettingsPage : ContentPage
         _logger = logger;
         foreach (var p in LinkTechnologyPresetExtensions.AllPresets)
             _linkTechnology.Items.Add(p.GetDisplayLabel());
+        foreach (var l in VoiceNoiseSuppressionLevelExtensions.AllLevels)
+            _voiceNoiseSuppression.Items.Add(l.GetDisplayLabel());
         Title = "P2P routing";
         Content = new ScrollView
         {
@@ -68,6 +71,8 @@ public class RoutingSettingsPage : ContentPage
                     _suggestBluetoothPairing,
                     new Label { Text = "Share route table on UDP request (PeerSearch)" },
                     _advertisePeerSearch,
+                    new Label { Text = "Voice-call noise suppression" },
+                    _voiceNoiseSuppression,
                     new Button { Text = "Save", Command = new Command(async () => await SaveAsync()) }
                 }
             }
@@ -91,6 +96,9 @@ public class RoutingSettingsPage : ContentPage
             _enableBluetoothTransport.IsToggled = s.EnableBluetoothTransport;
             _suggestBluetoothPairing.IsToggled = s.SuggestBluetoothPairing;
             _advertisePeerSearch.IsToggled = s.AdvertisedPeerCapabilities.HasFlag(PresencePeerCapabilities.PeerSearch);
+            var nsIdx = Array.IndexOf(VoiceNoiseSuppressionLevelExtensions.AllLevels,
+                s.VoiceNoiseSuppressionLevel);
+            _voiceNoiseSuppression.SelectedIndex = nsIdx >= 0 ? nsIdx : 0;
             await LoadBluetoothAdaptersAsync(s).ConfigureAwait(true);
         }
         catch (Exception ex)
@@ -184,6 +192,11 @@ public class RoutingSettingsPage : ContentPage
         if (li < 0 || li >= LinkTechnologyPresetExtensions.AllPresets.Length)
             li = 0;
 
+        var nsi = _voiceNoiseSuppression.SelectedIndex;
+        var voiceNs = nsi >= 0 && nsi < VoiceNoiseSuppressionLevelExtensions.AllLevels.Length
+            ? VoiceNoiseSuppressionLevelExtensions.AllLevels[nsi]
+            : VoiceNoiseSuppressionLevel.High;
+
         var cap = (_runtime.Settings.AdvertisedPeerCapabilities & ~PresencePeerCapabilities.PeerSearch) |
                   PresencePeerCapabilities.Chat;
         if (_advertisePeerSearch.IsToggled)
@@ -199,6 +212,7 @@ public class RoutingSettingsPage : ContentPage
             EnableUdpTransport = _enableUdpTransport.IsToggled,
             EnableBluetoothTransport = _enableBluetoothTransport.IsToggled,
             SuggestBluetoothPairing = _suggestBluetoothPairing.IsToggled,
+            VoiceNoiseSuppressionLevel = voiceNs,
             AdvertisedPeerCapabilities = cap
         };
         ApplySelectedAdapter(settings);
@@ -214,6 +228,7 @@ public class RoutingSettingsPage : ContentPage
         _runtime.Settings.SelectedBluetoothAdapterDeviceId = settings.SelectedBluetoothAdapterDeviceId;
         _runtime.Settings.SelectedBluetoothAdapterMac = settings.SelectedBluetoothAdapterMac;
         _runtime.Settings.SuggestBluetoothPairing = settings.SuggestBluetoothPairing;
+        _runtime.Settings.VoiceNoiseSuppressionLevel = settings.VoiceNoiseSuppressionLevel;
         _runtime.Settings.AdvertisedPeerCapabilities =
             settings.AdvertisedPeerCapabilities | PresencePeerCapabilities.Chat;
         _bluetoothTransport.ApplySettings(settings);

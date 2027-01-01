@@ -19,6 +19,7 @@ using ShortP2P.Discovery.Pings;
 using ShortP2P.Discovery.Profile;
 using ShortP2P.Discovery.RouteTables;
 using ShortP2P.MauiApp.Services;
+using ShortP2P.MauiApp.Voice;
 using ShortP2P.Transport;
 using ShortP2P.Transport.Abstractions;
 #if ANDROID
@@ -79,6 +80,7 @@ public static class MauiProgram
         builder.Services.AddSingleton<DeviceIdProvider>();
         builder.Services.AddSingleton<MessengerServerManager>();
         builder.Services.AddSingleton<MessengerServerSyncService>();
+        builder.Services.AddSingleton<VoiceCallCoordinator>();
 #if ANDROID
         builder.Services.AddSingleton<IBluetoothRadioCatalog, AndroidBluetoothRadioCatalog>();
         builder.Services.AddSingleton<IBleShortP2PPeripheralScanner>(_ =>
@@ -124,6 +126,7 @@ public static class MauiProgram
         builder.Services.AddTransient<LanScanPage>();
         builder.Services.AddTransient<ProfilePage>();
         builder.Services.AddTransient<LogsPage>();
+        builder.Services.AddTransient<CallPage>();
 
 #if DEBUG
         builder.Logging.AddDebug();

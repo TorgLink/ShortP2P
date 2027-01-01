@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using ShortP2P.Auth;
 using ShortP2P.Client;
@@ -89,6 +90,15 @@ public partial class ChatDetailPage : ContentPage
         MessageEntry.HandlerChanged += OnMessageEntryHandlerChanged;
         if (MessageEntry.Handler?.PlatformView is not null)
             AttachMessageEntryPlatformKeyboard(MessageEntry.Handler.PlatformView);
+    }
+
+    private async void OnCallClicked(object? sender, EventArgs e)
+    {
+        if (_chat is null)
+            return;
+        var page = MauiProgram.Services.GetRequiredService<CallPage>();
+        page.ChatId = _chat.Id;
+        await Navigation.PushAsync(page).ConfigureAwait(true);
     }
 
     private void OnMessageEntryHandlerChanged(object? sender, EventArgs e)

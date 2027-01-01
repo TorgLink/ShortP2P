@@ -4,6 +4,7 @@ using ShortP2P.MessengerServer.Contracts;
 using ShortP2P.MessengerServer.Contracts.Dtos;
 using ShortP2P.MessengerServer.Domain;
 using ShortP2P.MessengerServer.UseCases.ServerTech;
+using ShortP2P.MessengerServer.Api.Calls;
 
 namespace ShortP2P.MessengerServer.Api.Controllers;
 
@@ -11,7 +12,8 @@ namespace ShortP2P.MessengerServer.Api.Controllers;
 [Route($"{ApiRoutes.Prefix}/server-tech")]
 public sealed class ServerTechController(
     GetTotalPowerUseCase getTotalPowerUseCase,
-    GetFreePowersUseCase getFreePowersUseCase) : ControllerBase
+    GetFreePowersUseCase getFreePowersUseCase,
+    CallService callService) : ControllerBase
 {
     [HttpGet("power")]
     [AllowAnonymous]
@@ -76,4 +78,8 @@ public sealed class ServerTechController(
             });
         }
     }
+
+    [HttpGet("relay-capacity")]
+    [AllowAnonymous]
+    public IActionResult GetRelayCapacity() => Ok(callService.GetCapacity());
 }

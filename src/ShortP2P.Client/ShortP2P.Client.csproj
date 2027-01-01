@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
     <PropertyGroup>
         <TargetFramework>$(NetCoreTargetFramework)</TargetFramework>
@@ -43,6 +43,8 @@
         <Compile Remove="LocalNetwork\LanBroadcastHelper.cs" />
         <Compile Remove="Qr\LocalIPv4Resolver.cs" />
         <Compile Remove="Routing\P2pRoutingSettings.cs" />
+        <Compile Remove="Routing\VoiceNoiseSuppressionLevel.cs" />
+        <Compile Remove="Routing\VoiceNoiseSuppressionLevelExtensions.cs" />
         <Compile Remove="Routing\LinkTechnologyPreset.cs" />
         <Compile Remove="Routing\TrafficQualityMode.cs" />
         <Compile Remove="Routing\PresencePeerCapabilities.cs" />
