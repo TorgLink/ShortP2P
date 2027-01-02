@@ -15,7 +15,7 @@ public sealed class CallOptions
     public int RelayUdpPort { get; set; } = 17600;
 
     /// <summary>Administrative relay cap. 0 disables relay while signaling may remain available.</summary>
-    public int MaxRelaysInSettings { get; set; } = 100;
+    public int MaxRelaysInSettings { get; set; } = 10;
 
     public int MaxIngressKbps { get; set; } = 100_000;
     public int MaxEgressKbps { get; set; } = 100_000;
