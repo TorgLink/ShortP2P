@@ -198,6 +198,57 @@ public class CallServiceTests
     }
 
     [Fact]
+    public void RecordingFlagsAreVisiblePerViewerAndClearOnEnd()
+    {
+        var (service, _, _) = Create();
+        var invited = service.Invite("alice", new CallInviteRequest
+        {
+            CallId = "call-rec",
+            TargetNetworkId = "bob",
+            Mode = CallMode.Server,
+            RatePolicy = CallRatePolicy.Dynamic,
+            BitrateKbps = 8,
+            FrameMs = 60,
+            Recording = true
+        });
+
+        Assert.True(invited.RecordingByMe);
+        Assert.False(invited.RecordingByPeer);
+        Assert.True(Assert.Single(service.GetPendingInvites("bob")).Recording);
+
+        var accepted = service.Accept("bob", new CallAcceptRequest { CallId = "call-rec" });
+        Assert.False(accepted.RecordingByMe);
+        Assert.True(accepted.RecordingByPeer);
+
+        var bobStarted = service.SetRecording("bob", new CallRecordingRequest
+        {
+            CallId = "call-rec",
+            Enabled = true
+        });
+        Assert.True(bobStarted.RecordingByMe);
+        Assert.True(bobStarted.RecordingByPeer);
+
+        var aliceState = service.GetState("alice", "call-rec");
+        Assert.True(aliceState.RecordingByMe);
+        Assert.True(aliceState.RecordingByPeer);
+
+        var bobStopped = service.SetRecording("bob", new CallRecordingRequest
+        {
+            CallId = "call-rec",
+            Enabled = false
+        });
+        Assert.False(bobStopped.RecordingByMe);
+        Assert.True(bobStopped.RecordingByPeer);
+
+        var ended = service.End("alice", "call-rec");
+        Assert.False(ended.RecordingByMe);
+        Assert.False(ended.RecordingByPeer);
+        var bobEnded = service.GetState("bob", "call-rec");
+        Assert.False(bobEnded.RecordingByMe);
+        Assert.False(bobEnded.RecordingByPeer);
+    }
+
+    [Fact]
     public void RelayHubForwardsPayloadToOtherSlotOnly()
     {
         var hub = new CallRelayHub();

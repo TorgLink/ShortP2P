@@ -216,6 +216,11 @@ public interface IMessengerServerApi
         CallRateChangeRequest request,
         CancellationToken cancellationToken = default);
 
+    /// <summary>POST <see cref="ApiRoutes.CallRecording"/> — start or stop recording for this participant.</summary>
+    Task<CallStateResponse> SetCallRecordingAsync(
+        CallRecordingRequest request,
+        CancellationToken cancellationToken = default);
+
     /// <summary>GET <see cref="ApiRoutes.ServerTechRelayCapacity"/> — aggregate relay capacity snapshot.</summary>
     Task<ServerRelayCapacityResponse> GetRelayCapacityAsync(CancellationToken cancellationToken = default);
 }

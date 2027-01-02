@@ -9,5 +9,6 @@ public sealed class CallInviteDto
     public CallRatePolicy RatePolicy { get; init; }
     public int BitrateKbps { get; init; }
     public int FrameMs { get; init; }
+    public bool Recording { get; init; }
     public required DateTime CreatedAtUtc { get; init; }
 }

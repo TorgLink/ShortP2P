@@ -622,6 +622,21 @@ public sealed class MessengerServerApiClient(
             .ConfigureAwait(false);
     }
 
+    public async Task<CallStateResponse> SetCallRecordingAsync(
+        CallRecordingRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        Require.NotNull(request);
+
+        using var response = await httpClient
+            .PostAsync(ApiRoutes.CallRecording, MessengerServerJson.ToJsonContent(request), cancellationToken)
+            .ConfigureAwait(false);
+
+        return await MessengerServerJson
+            .ReadJsonAsync<CallStateResponse>(response, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
     public async Task<ServerRelayCapacityResponse> GetRelayCapacityAsync(
         CancellationToken cancellationToken = default)
     {

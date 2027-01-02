@@ -13,6 +13,10 @@ public sealed class CallStateResponse
     public required int FrameMs { get; init; }
     public required int Generation { get; init; }
     public CallRelayInfo? Relay { get; init; }
+    /// <summary>True when the viewer's own side is recording this call.</summary>
+    public bool RecordingByMe { get; init; }
+    /// <summary>True when the other participant is recording this call.</summary>
+    public bool RecordingByPeer { get; init; }
     public string? Reason { get; init; }
     public required DateTime UpdatedAtUtc { get; init; }
 }

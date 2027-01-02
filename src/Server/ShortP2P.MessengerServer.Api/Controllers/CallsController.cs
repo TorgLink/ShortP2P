@@ -117,4 +117,17 @@ public sealed class CallsController(
             return this.ToApiErrorResult(ex);
         }
     }
+
+    [HttpPost("recording")]
+    public IActionResult Recording([FromBody] CallRecordingRequest request)
+    {
+        try
+        {
+            return Ok(calls.SetRecording(HttpContext.RequireNetworkId(), request));
+        }
+        catch (UseCaseException ex)
+        {
+            return this.ToApiErrorResult(ex);
+        }
+    }
 }

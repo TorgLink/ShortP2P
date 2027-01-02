@@ -81,6 +81,7 @@ public static class ApiRoutes
 
     /// <summary>POST change the symmetric target bitrate of an active voice call.</summary>
     public const string CallRate = Prefix + "/calls/rate";
+    public const string CallRecording = Prefix + "/calls/recording";
 
     /// <summary>GET anonymous health ping (200 OK).</summary>
     public const string HealthPing = Prefix + "/health/ping";

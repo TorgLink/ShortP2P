@@ -9,4 +9,7 @@ public sealed class CallInviteRequest
     public CallRatePolicy RatePolicy { get; init; } = CallRatePolicy.Dynamic;
     public int BitrateKbps { get; init; } = 8;
     public int FrameMs { get; init; } = 60;
+
+    /// <summary>True when the caller wants to record the call from the start.</summary>
+    public bool Recording { get; init; }
 }

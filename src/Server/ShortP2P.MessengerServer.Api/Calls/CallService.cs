@@ -51,6 +51,7 @@ public sealed class CallService(
                 RatePolicy = request.RatePolicy,
                 BitrateKbps = request.BitrateKbps,
                 FrameMs = request.FrameMs,
+                RecordingByCaller = request.Recording,
                 State = CallState.Invited,
                 Generation = 1,
                 CreatedAtUtc = now,
@@ -58,13 +59,14 @@ public sealed class CallService(
             };
             _sessions.Add(session.CallId, session);
             _logger.LogInformation(
-                "Call invite call={CallId} caller={Caller} target={Target} rate={RatePolicy} bitrate={BitrateKbps} frameMs={FrameMs}",
+                "Call invite call={CallId} caller={Caller} target={Target} rate={RatePolicy} bitrate={BitrateKbps} frameMs={FrameMs} recording={Recording}",
                 session.CallId,
                 ShortId(session.Caller),
                 ShortId(session.Callee),
                 session.RatePolicy,
                 session.BitrateKbps,
-                session.FrameMs);
+                session.FrameMs,
+                session.RecordingByCaller);
             return ToResponse(session, caller, now);
         }
     }
@@ -86,6 +88,7 @@ public sealed class CallService(
                     RatePolicy = s.RatePolicy,
                     BitrateKbps = s.BitrateKbps,
                     FrameMs = s.FrameMs,
+                    Recording = s.RecordingByCaller,
                     CreatedAtUtc = s.CreatedAtUtc
                 })
                 .ToArray();
@@ -110,6 +113,8 @@ public sealed class CallService(
             {
                 session.State = CallState.Failed;
                 session.Reason = "No free relay capacity on this server.";
+                session.RecordingByCaller = false;
+                session.RecordingByCallee = false;
                 session.UpdatedAtUtc = now;
                 _logger.LogWarning(
                     "Call accept failed call={CallId}: no free relay capacity (free={FreeRelays})",
@@ -148,6 +153,8 @@ public sealed class CallService(
             if (session.State == CallState.Invited)
             {
                 session.State = CallState.Rejected;
+                session.RecordingByCaller = false;
+                session.RecordingByCallee = false;
                 session.Reason = request.Reason?.Trim() is { Length: > 0 } reason ? reason : "Declined";
                 session.UpdatedAtUtc = clock.UtcNow;
                 _logger.LogInformation(
@@ -184,6 +191,8 @@ public sealed class CallService(
             if (session.State is CallState.Invited or CallState.Accepted)
             {
                 ReleaseRelayLocked(session);
+                session.RecordingByCaller = false;
+                session.RecordingByCallee = false;
                 session.State = CallState.Ended;
                 session.UpdatedAtUtc = clock.UtcNow;
                 _logger.LogInformation(
@@ -232,6 +241,35 @@ public sealed class CallService(
         }
     }
 
+    public CallStateResponse SetRecording(string viewer, CallRecordingRequest request)
+    {
+        lock (_gate)
+        {
+            CleanupLocked();
+            var session = RequireSession(request.CallId);
+            var isCaller = string.Equals(session.Caller, viewer, StringComparison.Ordinal);
+            if (!isCaller && !string.Equals(session.Callee, viewer, StringComparison.Ordinal))
+                throw UseCaseException.Forbidden("Not a participant of this call.");
+            // The caller may arm/disarm recording while the invite is ringing; the callee can change
+            // its own recording only once the call is accepted.
+            if (session.State != CallState.Accepted &&
+                !(session.State == CallState.Invited && isCaller))
+                throw UseCaseException.Conflict("The call is not active.");
+
+            if (isCaller)
+                session.RecordingByCaller = request.Enabled;
+            else
+                session.RecordingByCallee = request.Enabled;
+            session.UpdatedAtUtc = clock.UtcNow;
+            _logger.LogInformation(
+                "Call recording changed call={CallId} by={By} enabled={Enabled}",
+                session.CallId,
+                ShortId(viewer),
+                request.Enabled);
+            return ToResponse(session, viewer, session.UpdatedAtUtc);
+        }
+    }
+
     public void CleanupExpired()
     {
         lock (_gate)
@@ -264,6 +302,8 @@ public sealed class CallService(
             if (session.State == CallState.Accepted && now - session.CreatedAtUtc > maxDuration)
             {
                 ReleaseRelayLocked(session);
+                session.RecordingByCaller = false;
+                session.RecordingByCallee = false;
                 session.State = CallState.Ended;
                 session.Reason = "Maximum call duration reached.";
                 session.UpdatedAtUtc = now;
@@ -365,6 +405,12 @@ public sealed class CallService(
             FrameMs = session.FrameMs,
             Generation = session.Generation,
             Relay = relay,
+            RecordingByMe = string.Equals(viewer, session.Caller, StringComparison.Ordinal)
+                ? session.RecordingByCaller
+                : session.RecordingByCallee,
+            RecordingByPeer = string.Equals(viewer, session.Caller, StringComparison.Ordinal)
+                ? session.RecordingByCallee
+                : session.RecordingByCaller,
             Reason = session.Reason,
             UpdatedAtUtc = now
         };
@@ -384,6 +430,8 @@ public sealed class CallService(
         public string? RelayTokenHex { get; set; }
         public string? RelayHost { get; set; }
         public int? RelayPort { get; set; }
+        public bool RecordingByCaller { get; set; }
+        public bool RecordingByCallee { get; set; }
         public string? Reason { get; set; }
         public required DateTime CreatedAtUtc { get; init; }
         public DateTime UpdatedAtUtc { get; set; }
