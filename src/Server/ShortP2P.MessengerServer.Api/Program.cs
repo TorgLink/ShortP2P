@@ -12,6 +12,8 @@ using ShortP2P.MessengerServer.Infrastructure.Trust;
 using ShortP2P.MessengerServer.UseCases.Abstractions;
 
 var builder = WebApplication.CreateBuilder(args);
+var callsLogDirectory = Path.Combine(AppContext.BaseDirectory, "logs");
+builder.Logging.AddProvider(new CallFileLoggerProvider(callsLogDirectory));
 
 builder.WebHost.ConfigureKestrel(options =>
 {

@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Logging.Abstractions;
 using ShortP2P.MessengerServer.Contracts.Dtos.Calls;
 using ShortP2P.MessengerServer.UseCases;
 using ShortP2P.MessengerServer.UseCases.Abstractions;
@@ -12,11 +13,13 @@ namespace ShortP2P.MessengerServer.Api.Calls;
 public sealed class CallService(
     IOptions<CallOptions> options,
     CallRelayHub relayHub,
-    IClock clock)
+    IClock clock,
+    ILogger<CallService>? logger = null)
 {
     private readonly object _gate = new();
     private readonly Dictionary<string, CallSession> _sessions = new(StringComparer.Ordinal);
     private readonly CallOptions _options = options.Value;
+    private readonly ILogger<CallService> _logger = logger ?? NullLogger<CallService>.Instance;
     private int _reservedRelays;
 
     public CallStateResponse Invite(string caller, CallInviteRequest request)
@@ -54,6 +57,14 @@ public sealed class CallService(
                 UpdatedAtUtc = now
             };
             _sessions.Add(session.CallId, session);
+            _logger.LogInformation(
+                "Call invite call={CallId} caller={Caller} target={Target} rate={RatePolicy} bitrate={BitrateKbps} frameMs={FrameMs}",
+                session.CallId,
+                ShortId(session.Caller),
+                ShortId(session.Callee),
+                session.RatePolicy,
+                session.BitrateKbps,
+                session.FrameMs);
             return ToResponse(session, caller, now);
         }
     }
@@ -100,6 +111,10 @@ public sealed class CallService(
                 session.State = CallState.Failed;
                 session.Reason = "No free relay capacity on this server.";
                 session.UpdatedAtUtc = now;
+                _logger.LogWarning(
+                    "Call accept failed call={CallId}: no free relay capacity (free={FreeRelays})",
+                    session.CallId,
+                    capacity.FreeRelays);
                 return ToResponse(session, caller, now);
             }
 
@@ -111,6 +126,13 @@ public sealed class CallService(
             session.Generation++;
             session.UpdatedAtUtc = now;
             _reservedRelays++;
+            _logger.LogInformation(
+                "Call accepted call={CallId} callee={Callee} relay={RelayHost}:{RelayPort} freeRelays={FreeRelays}",
+                session.CallId,
+                ShortId(session.Callee),
+                session.RelayHost,
+                session.RelayPort,
+                capacity.FreeRelays);
             return ToResponse(session, caller, now);
         }
     }
@@ -128,6 +150,11 @@ public sealed class CallService(
                 session.State = CallState.Rejected;
                 session.Reason = request.Reason?.Trim() is { Length: > 0 } reason ? reason : "Declined";
                 session.UpdatedAtUtc = clock.UtcNow;
+                _logger.LogInformation(
+                    "Call rejected call={CallId} callee={Callee} reason={Reason}",
+                    session.CallId,
+                    ShortId(session.Callee),
+                    session.Reason);
             }
 
             return ToResponse(session, caller, clock.UtcNow);
@@ -159,6 +186,10 @@ public sealed class CallService(
                 ReleaseRelayLocked(session);
                 session.State = CallState.Ended;
                 session.UpdatedAtUtc = clock.UtcNow;
+                _logger.LogInformation(
+                    "Call ended call={CallId} by={By}",
+                    session.CallId,
+                    ShortId(caller));
             }
 
             return ToResponse(session, caller, clock.UtcNow);
@@ -182,6 +213,12 @@ public sealed class CallService(
             session.BitrateKbps = request.BitrateKbps;
             session.Generation++;
             session.UpdatedAtUtc = clock.UtcNow;
+            _logger.LogInformation(
+                "Call rate changed call={CallId} by={By} bitrate={BitrateKbps} generation={Generation}",
+                session.CallId,
+                ShortId(caller),
+                session.BitrateKbps,
+                session.Generation);
             return ToResponse(session, caller, clock.UtcNow);
         }
     }
@@ -215,6 +252,11 @@ public sealed class CallService(
         {
             if (session.State == CallState.Invited && now - session.UpdatedAtUtc > inviteTimeout)
             {
+                _logger.LogInformation(
+                    "Call invite expired call={CallId} caller={Caller} target={Target}",
+                    session.CallId,
+                    ShortId(session.Caller),
+                    ShortId(session.Callee));
                 remove.Add(session.CallId);
                 continue;
             }
@@ -225,6 +267,7 @@ public sealed class CallService(
                 session.State = CallState.Ended;
                 session.Reason = "Maximum call duration reached.";
                 session.UpdatedAtUtc = now;
+                _logger.LogInformation("Call ended call={CallId}: maximum duration reached", session.CallId);
             }
 
             if (session.State is CallState.Rejected or CallState.Ended or CallState.Failed &&
@@ -292,6 +335,9 @@ public sealed class CallService(
 
     private static bool IsLive(CallSession session) =>
         session.State is CallState.Invited or CallState.Accepted;
+
+    private static string ShortId(string value) =>
+        value.Length <= 8 ? value : value[..8] + "…";
 
     private static CallStateResponse ToResponse(CallSession session, string viewer, DateTime now)
     {

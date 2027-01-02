@@ -32,17 +32,35 @@ public sealed class CallRelayHub
     public void Release(string tokenHex) => _allocations.TryRemove(tokenHex, out _);
 
     /// <summary>Records the sender endpoint for its slot and returns the payload and the other participant endpoint.</summary>
-    public bool TryForward(ReadOnlySpan<byte> datagram, IPEndPoint sender, out byte[] payload, out IPEndPoint target)
+    public bool TryForward(ReadOnlySpan<byte> datagram, IPEndPoint sender, out byte[] payload, out IPEndPoint target) =>
+        TryForward(datagram, sender, out payload, out target, out _);
+
+    /// <summary>
+    ///     Same as <see cref="TryForward(ReadOnlySpan{byte}, IPEndPoint, out byte[], out IPEndPoint)" /> but also
+    ///     reports why a datagram was dropped, for diagnostics.
+    /// </summary>
+    public bool TryForward(
+        ReadOnlySpan<byte> datagram,
+        IPEndPoint sender,
+        out byte[] payload,
+        out IPEndPoint target,
+        out string dropReason)
     {
         payload = [];
         target = null!;
         if (datagram.Length <= HeaderBytes)
+        {
+            dropReason = "empty-payload";
             return false;
+        }
 
         var tokenHex = Convert.ToHexString(datagram[..8]);
         var slot = datagram[8];
         if (slot > 1 || !_allocations.TryGetValue(tokenHex, out var allocation))
+        {
+            dropReason = "unknown-token-or-slot";
             return false;
+        }
 
         IPEndPoint? peer;
         lock (allocation.Gate)
@@ -52,10 +70,14 @@ public sealed class CallRelayHub
         }
 
         if (peer is null)
+        {
+            dropReason = "peer-not-seen-yet";
             return false;
+        }
 
         payload = datagram[HeaderBytes..].ToArray();
         target = peer;
+        dropReason = "";
         return true;
     }
 
